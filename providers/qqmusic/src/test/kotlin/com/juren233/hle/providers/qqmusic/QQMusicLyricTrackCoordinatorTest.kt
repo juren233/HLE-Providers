@@ -432,6 +432,41 @@ class QQMusicLyricTrackCoordinatorTest {
     }
 
     @Test
+    fun `free edition takes the full artist from the bluetooth lyrics artist field`() {
+        // 2026-11-30 真机：简洁版开「蓝牙歌词」放 Unstable（Justin Bieber/The Kid LAROI），岛上只有歌名占位。
+        // 简洁版有歌词行时写 TITLE=歌词行、ARTIST=「歌名-歌手」（HostMediaSession.d()/e()），
+        // Unstable 第一句从 0 秒开始，插件从没见过会话标题等于歌名。快照 getSingerName() 只给第一位歌手，
+        // 插件发「Justin Bieber」，SystemUI 从「歌名-歌手」拆出完整歌手核对身份，整首歌词被当成别的歌丢掉。
+        val sessionFirst = QQMusicLyricTrackCoordinator(QQMusicRuntimePlan.FREE_PACKAGE)
+        sessionFirst.onMetadata(
+            freeMetadata("Uh-uh unstable", "Unstable-Justin Bieber/The Kid LAROI", 158_000L),
+        )
+        val load = sessionFirst.onQueueSnapshot(
+            snapshot("300113889", "Unstable", "Justin Bieber", duration = 158_000L),
+        ) as QQMusicLyricTrackDecision.Load
+        assertEquals("Unstable", load.track.title)
+        assertEquals("Justin Bieber/The Kid LAROI", load.track.artist)
+
+        // 快照先到：先按快照歌手发，会话一到就改用完整写法
+        val snapshotFirst = QQMusicLyricTrackCoordinator(QQMusicRuntimePlan.FREE_PACKAGE)
+        snapshotFirst.onQueueSnapshot(snapshot("300113889", "Unstable", "Justin Bieber", duration = 158_000L))
+        val reload = snapshotFirst.onMetadata(
+            freeMetadata("Lyrics by：Josh Gudwin/Justin Bieber", "Unstable-Justin Bieber/The Kid LAROI", 158_000L),
+        ) as QQMusicLyricTrackDecision.Load
+        assertEquals("Justin Bieber/The Kid LAROI", reload.track.artist)
+    }
+
+    @Test
+    fun `free edition ignores bluetooth lyrics artist field of another song`() {
+        val coordinator = QQMusicLyricTrackCoordinator(QQMusicRuntimePlan.FREE_PACKAGE)
+        // 快照已切到下一首、会话还是上一首的「歌名-歌手」：歌名对不上，不借用
+        coordinator.onMetadata(freeMetadata("故事的小黄花", "晴天-周杰伦/方文山", 269_000L))
+        val load = coordinator.onQueueSnapshot(snapshot("102065756", "稻香", "周杰伦"))
+            as QQMusicLyricTrackDecision.Load
+        assertEquals("周杰伦", load.track.artist)
+    }
+
+    @Test
     fun `free edition ignores session artist of a different singer group`() {
         val coordinator = QQMusicLyricTrackCoordinator(QQMusicRuntimePlan.FREE_PACKAGE)
         coordinator.onMetadata(freeMetadata("晴天", "群星", 269_000L))

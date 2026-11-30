@@ -213,7 +213,7 @@ internal class QQMusicLyricTrackCoordinator(
         val snapshotArtist = current.artist.takeIf { normalize(it).isNotEmpty() }
         // 快照只给第一位歌手，会话是全部歌手：同曲且歌手组一致时用会话写法，
         // SystemUI 按会话歌手核对身份。之后会话被蓝牙歌词改写也沿用这次确认的写法，不来回切。
-        val sessionArtist = sameSong?.artist
+        val sessionArtist = (sameSong?.artist ?: bluetoothLyricsArtist(metadata, current.title))
             ?.takeIf { snapshotArtist == null || QQMusicArtistNames.compatible(it, snapshotArtist) }
             ?.also { freeSessionArtist = current.id to it }
             ?: freeSessionArtist?.takeIf { it.first == current.id }?.second
@@ -225,6 +225,18 @@ internal class QQMusicLyricTrackCoordinator(
                 ?: sameSong?.duration?.takeIf { it > 0L }
                 ?: 0L,
         )
+    }
+
+    /**
+     * 简洁版开「蓝牙歌词」后，有歌词行时会话写 TITLE=歌词行、ARTIST=「歌名-歌手」（App 的 HostMediaSession）。
+     * 歌词从 0 秒开始、中途打开 App 或插件中途加载时，会话标题从不等于歌名；
+     * 只有歌手字段恰好以「快照歌名-」开头，才取后面的完整歌手写法，上一首的组合串对不上歌名不会被借用。
+     */
+    private fun bluetoothLyricsArtist(metadata: QQMusicLyricTrack?, snapshotTitle: String): String? {
+        val combined = metadata?.artist?.trim().orEmpty()
+        val prefix = snapshotTitle.trim().takeIf(String::isNotEmpty)?.plus('-') ?: return null
+        if (!combined.startsWith(prefix, ignoreCase = true)) return null
+        return combined.substring(prefix.length).trim().takeIf(String::isNotEmpty)
     }
 
     private fun sameIdentity(
