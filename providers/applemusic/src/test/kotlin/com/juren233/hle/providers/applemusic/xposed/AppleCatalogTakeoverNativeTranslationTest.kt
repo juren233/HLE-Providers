@@ -7,13 +7,21 @@
 package com.juren233.hle.providers.applemusic.xposed
 
 import com.juren233.hle.providers.applemusic.xposed.parser.AppleLyricsParserAccess
+import com.juren233.hyperlyricsenhanced.common.lyric.AppleNativeCompanionCodec
+import com.juren233.hyperlyricsenhanced.common.lyric.AppleNativeCompanionLine
+import com.juren233.hyperlyricsenhanced.common.lyric.LyricMetadataKeys
+import com.juren233.hyperlyricsenhanced.lyric.model.RichLyricLine
+import com.juren233.hyperlyricsenhanced.lyric.model.lyricMetadataOf
 import io.github.proify.lyricon.lyric.model.Song
 import io.github.proify.lyricon.provider.RemotePlayer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 
 /**
@@ -26,6 +34,8 @@ class AppleCatalogTakeoverNativeTranslationTest {
     private val songId = "1833384255"
     private val published = mutableListOf<Song?>()
     private val savedFields = mutableMapOf<String, Any?>()
+    private val savedDiskDirs = mutableMapOf<String, Any?>()
+    private lateinit var diskDir: File
 
     private val access = AppleLyricsParserAccess.from(
         AppleMusicHookResolver(
@@ -72,12 +82,118 @@ class AppleCatalogTakeoverNativeTranslationTest {
         setField("lastPublishedDisplayTranslation", false)
         setField("lastNativeTranslatedSong", null)
         AppleNativeLyricsParseCache.resetForTest()
+        diskDir = Files.createTempDirectory("catalog-takeover").toFile()
+        diskDirFields.forEach { name ->
+            val field = runCatching { diskField(name) }.getOrNull() ?: return@forEach
+            savedDiskDirs[name] = field.get(DiskSongManager)
+            field.set(DiskSongManager, File(diskDir, name))
+        }
+        DiskSongManager.delete(songId)
     }
 
     @After
     fun tearDown() {
         savedFields.forEach { (name, value) -> setField(name, value) }
         AppleNativeLyricsParseCache.resetForTest()
+        DiskSongManager.delete(songId)
+        savedDiskDirs.forEach { (name, value) -> diskField(name).set(DiskSongManager, value) }
+        diskDir.deleteRecursively()
+    }
+
+    @Test
+    fun `cached supplement restored on track change carries the Apple native translation of that song`() {
+        // 原生对象（带简体译文）→ 目录源逐字补充对象：歌曲缓存只剩最后一次解析，即不带译文的补充歌词。
+        publishNativeThenSupplement(catalogSupplementSong())
+        DiskSongManager.saveMissingLyrics(missingLyricsRecord())
+        // 切到别的歌再切回来；进程内记下的原生译文也不在了（例如 Apple Music 被系统回收后重启）。
+        PlaybackManager.onSongChanged("6814997402")
+        setField("lastNativeTranslatedSong", null)
+        published.clear()
+
+        PlaybackManager.onSongChanged(songId)
+
+        val restored = published.first()!!
+        assertEquals("先发出的是缓存里的补充歌词", catalogTexts, restored.lyrics.orEmpty().map { it.text })
+        assertTrue(
+            restored.metadata?.getString(LyricMetadataKeys.APPLE_MISSING_LYRICS_SUPPLEMENT).toBoolean(),
+        )
+        val companion = AppleNativeCompanionCodec.decode(
+            restored.metadata?.getString(LyricMetadataKeys.APPLE_NATIVE_COMPANION),
+        )
+        assertEquals(appleLines.map { it.third }, companion?.map { it.text })
+        assertEquals(appleLines.map { it.first.toLong() }, companion?.map { it.begin })
+        assertEquals(simplifiedTranslations, companion?.map { it.translation })
+    }
+
+    @Test
+    fun `cached supplement of a song without Apple native translation carries nothing extra`() {
+        PlaybackManager.onLyricsBuilt(
+            nativeSongObj = FakeSong(songId, appleLines.map { (begin, end, text) -> FakeLine(begin, end, text, null, emptyList()) }),
+            source = "apple",
+            visibleSongId = songId,
+            playbackSongId = songId,
+            trigger = "build",
+        )
+        PlaybackManager.onLyricsBuilt(
+            nativeSongObj = catalogSupplementSong(),
+            source = "apple",
+            visibleSongId = songId,
+            playbackSongId = songId,
+            trigger = "presentation",
+            supplementPointer = true,
+        )
+        DiskSongManager.saveMissingLyrics(missingLyricsRecord())
+        PlaybackManager.onSongChanged("6814997402")
+        published.clear()
+
+        PlaybackManager.onSongChanged(songId)
+
+        assertNull(published.first()!!.metadata?.getString(LyricMetadataKeys.APPLE_NATIVE_COMPANION))
+    }
+
+    @Test
+    fun `Apple native object rebuilt without translation keeps the last translated lines for the supplement`() {
+        publishNativeThenSupplement(catalogSupplementSong())
+        // Apple 同曲重建出不带译文的原生对象（例如译文还没下载完）：不能把记下的译文清掉。
+        PlaybackManager.onLyricsBuilt(
+            nativeSongObj = FakeSong(songId, appleLines.map { (begin, end, text) -> FakeLine(begin, end, text, null, emptyList()) }),
+            source = "apple",
+            visibleSongId = songId,
+            playbackSongId = songId,
+            trigger = "build",
+        )
+        PlaybackManager.onLyricsBuilt(
+            nativeSongObj = catalogSupplementSong(),
+            source = "apple",
+            visibleSongId = songId,
+            playbackSongId = songId,
+            trigger = "presentation",
+            supplementPointer = true,
+        )
+        DiskSongManager.saveMissingLyrics(missingLyricsRecord())
+        PlaybackManager.onSongChanged("6814997402")
+        setField("lastNativeTranslatedSong", null)
+        published.clear()
+
+        PlaybackManager.onSongChanged(songId)
+
+        val companion = AppleNativeCompanionCodec.decode(
+            published.first()!!.metadata?.getString(LyricMetadataKeys.APPLE_NATIVE_COMPANION),
+        )
+        assertEquals(simplifiedTranslations, companion?.map { it.translation })
+    }
+
+    @Test
+    fun `companion encoding round trips lines and skips songs without translation or pronunciation`() {
+        val lines = listOf(
+            AppleNativeCompanionLine(begin = 1L, text = "a", translation = "甲"),
+            AppleNativeCompanionLine(begin = 2L, text = "b", roma = "bi"),
+            AppleNativeCompanionLine(begin = 3L, text = ""),
+        )
+        assertEquals(lines, AppleNativeCompanionCodec.decode(AppleNativeCompanionCodec.encode(lines)))
+        assertNull(AppleNativeCompanionCodec.encode(listOf(AppleNativeCompanionLine(begin = 1L, text = "a"))))
+        assertNull(AppleNativeCompanionCodec.decode("not json"))
+        assertNull(AppleNativeCompanionCodec.decode("""[{"b":1,"t":"a"}]"""))
     }
 
     @Test
@@ -312,6 +428,24 @@ class AppleCatalogTakeoverNativeTranslationTest {
         }
         return FakeLine(begin, end, text, null, words)
     }
+
+    /** 与无歌词补充保存的记录相同：本曲已确认用三方来源，切回来时按补充歌词发布缓存。 */
+    private fun missingLyricsRecord() = com.juren233.hyperlyricsenhanced.lyric.model.Song(
+        id = songId,
+        name = "Everything Goes On",
+        metadata = lyricMetadataOf(
+            LyricMetadataKeys.APPLE_MISSING_LYRICS_SUPPLEMENT to "true",
+            LyricMetadataKeys.APPLE_MISSING_LYRICS_SOURCE to "NE",
+        ),
+        lyrics = catalogTexts.mapIndexed { index, text ->
+            RichLyricLine(begin = appleLines[index].first.toLong(), end = appleLines[index].second.toLong(), text = text)
+        },
+    )
+
+    private val diskDirFields = listOf("baseDir", "missingLyricsBaseDir", "appleNativeCompanionBaseDir")
+
+    private fun diskField(name: String) =
+        DiskSongManager::class.java.getDeclaredField(name).apply { isAccessible = true }
 
     private fun field(name: String) =
         PlaybackManager::class.java.getDeclaredField(name).apply { isAccessible = true }

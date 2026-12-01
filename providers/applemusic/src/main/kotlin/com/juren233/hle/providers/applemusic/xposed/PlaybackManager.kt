@@ -7,6 +7,8 @@
 package com.juren233.hle.providers.applemusic.xposed
 
 import com.juren233.hle.providers.applemusic.xposed.diagnostics.AppleMetadataFlowDiagnostics
+import com.juren233.hyperlyricsenhanced.common.lyric.AppleNativeCompanionCodec
+import com.juren233.hyperlyricsenhanced.common.lyric.AppleNativeCompanionLine
 import com.juren233.hyperlyricsenhanced.common.lyric.LyricMetadataKeys
 import io.github.proify.lyricon.lyric.model.Song
 import io.github.proify.lyricon.provider.RemotePlayer
@@ -233,6 +235,7 @@ object PlaybackManager {
             if (source == "apple" && AppleCatalogNativeTranslation.hasTranslation(parsedSong)) {
                 lastNativeTranslatedSong = parsedSong
             }
+            if (source == "apple") saveAppleNativeCompanion(id, parsedSong)
             parsedSong
         }
         val translatedLines = song.lyrics?.count { !it.translation.isNullOrBlank() } ?: 0
@@ -569,8 +572,27 @@ object PlaybackManager {
                     ?: persistedMetadata?.getString(key)
                 if (!value.isNullOrBlank()) add(key to value)
             }
+            if (song.metadata?.getString(LyricMetadataKeys.APPLE_NATIVE_COMPANION).isNullOrBlank()) {
+                songId?.let(DiskSongManager::loadAppleNativeCompanion)
+                    ?.let { add(LyricMetadataKeys.APPLE_NATIVE_COMPANION to it) }
+            }
         }
         return song.copy(metadata = lyricMetadataOf(*metadataEntries.toTypedArray()))
+    }
+
+    /** 记下这首歌的 Apple 原生歌词各行，供之后发布的补充歌词随附；整首没有译文也没有发音时不记。 */
+    private fun saveAppleNativeCompanion(id: String, song: Song) {
+        val encoded = AppleNativeCompanionCodec.encode(
+            song.lyrics.orEmpty().map { line ->
+                AppleNativeCompanionLine(
+                    begin = line.begin,
+                    text = line.text.orEmpty(),
+                    translation = line.translation,
+                    roma = line.roma,
+                )
+            },
+        ) ?: return
+        DiskSongManager.saveAppleNativeCompanion(id, encoded)
     }
 
     /**

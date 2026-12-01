@@ -35,6 +35,7 @@ object DiskSongManager {
 
     private var baseDir: File? = null
     private var missingLyricsBaseDir: File? = null
+    private var appleNativeCompanionBaseDir: File? = null
 
     fun initialize(context: Context) {
         val lyriconDir = File(context.filesDir, "lyricon")
@@ -47,6 +48,11 @@ object DiskSongManager {
             locale.toLanguageTag(),
         )
         missingLyricsBaseDir?.mkdirs()
+        appleNativeCompanionBaseDir = File(
+            File(lyriconDir, "apple_native_companion"),
+            locale.toLanguageTag(),
+        )
+        appleNativeCompanionBaseDir?.mkdirs()
     }
 
     private val writeLock = Any()
@@ -178,9 +184,29 @@ object DiskSongManager {
         !file.exists() || file.delete()
     }.getOrDefault(false)
 
+    /**
+     * 每首歌最近一次 Apple 原生歌词的各行正文、开始时间、译文与发音（已编码）。歌曲缓存只存最后一次解析，
+     * 三方补充歌词覆盖后就没有 Apple 的译文，补充歌词发布时由这里带上。内容未变时不写盘。
+     */
+    fun saveAppleNativeCompanion(id: String, encoded: String): Boolean = synchronized(writeLock) {
+        if (loadAppleNativeCompanion(id) == encoded) return true
+        runCatching {
+            getAppleNativeCompanionFile(id)
+                .also { it.parentFile?.mkdirs() }
+                .writeBytes(encoded.toByteArray(Charsets.UTF_8).deflate())
+        }.isSuccess
+    }
+
+    fun loadAppleNativeCompanion(id: String): String? = runCatching {
+        readCompressedJson("apple_native_companion", id, getAppleNativeCompanionFile(id)) { it }
+    }.getOrNull()
+
     //fun hasCache(id: String): Boolean = getFile(id).exists()
     private fun getFile(id: String): File = File(baseDir, "$id.json.gz")
 
     private fun getMissingLyricsFile(id: String): File =
         File(missingLyricsBaseDir, "$id.json.gz")
+
+    private fun getAppleNativeCompanionFile(id: String): File =
+        File(appleNativeCompanionBaseDir, "$id.companion.json.gz")
 }
