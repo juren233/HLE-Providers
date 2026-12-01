@@ -631,6 +631,13 @@ internal fun expandAppleLyricsPronunciationLanguages(original: List<String>): Li
         .filter(String::isNotEmpty)
         .distinct()
 
+/** 繁体中文请求末尾追加的简体译文候选（与 iOS 繁中系统显示简体译文一致）。 */
+private val SIMPLIFIED_CHINESE_TRANSLATION_FALLBACK = listOf("zh-Hans", "zh-Hans-CN")
+
+/**
+ * 展开歌词请求 l[lyrics] 的译文语言候选。繁体中文候选在前、简体兜底在后：
+ * 有繁体译文时仍优先繁体，只有简体译文时也能取到。
+ */
 internal fun expandAppleLyricsTranslationLanguages(original: List<String>): List<String> =
     original
         .flatMap { language ->
@@ -640,9 +647,11 @@ internal fun expandAppleLyricsTranslationLanguages(original: List<String>): List
                 "zh-hans-sg", "zh-sg" ->
                     listOf(language, "zh-Hans", "zh-Hans-SG", "zh-SG", "zh-Hans-CN")
                 "zh-hant", "zh-hant-tw", "zh-tw" ->
-                    listOf(language, "zh-Hant", "zh-Hant-TW", "zh-TW", "zh-Hant-HK")
+                    listOf(language, "zh-Hant", "zh-Hant-TW", "zh-TW", "zh-Hant-HK") +
+                        SIMPLIFIED_CHINESE_TRANSLATION_FALLBACK
                 "zh-hant-hk", "zh-hk", "zh-hant-mo", "zh-mo" ->
-                    listOf(language, "zh-Hant", "zh-Hant-HK", "zh-HK", "zh-Hant-TW")
+                    listOf(language, "zh-Hant", "zh-Hant-HK", "zh-HK", "zh-Hant-TW") +
+                        SIMPLIFIED_CHINESE_TRANSLATION_FALLBACK
                 else -> listOf(language)
             }
         }

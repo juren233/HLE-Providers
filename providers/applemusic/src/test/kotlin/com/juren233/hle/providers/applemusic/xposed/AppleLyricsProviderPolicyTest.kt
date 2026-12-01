@@ -403,6 +403,48 @@ class AppleLyricsProviderPolicyTest {
     }
 
     @Test
+    fun `traditional Chinese translation request keeps traditional first and asks for simplified fallback`() {
+        // 繁中系统下 Apple 只有简体译文时，请求里必须带上简体候选，原生翻译才能取到。
+        assertEquals(
+            listOf("zh-Hant", "zh-Hant-TW", "zh-TW", "zh-Hant-HK", "zh-Hans", "zh-Hans-CN"),
+            expandAppleLyricsTranslationLanguages(listOf("zh-Hant")),
+        )
+        assertEquals(
+            listOf("zh-TW", "zh-Hant", "zh-Hant-TW", "zh-Hant-HK", "zh-Hans", "zh-Hans-CN"),
+            expandAppleLyricsTranslationLanguages(listOf("zh-TW")),
+        )
+        assertEquals(
+            listOf("zh-Hant-HK", "zh-Hant", "zh-HK", "zh-Hant-TW", "zh-Hans", "zh-Hans-CN"),
+            expandAppleLyricsTranslationLanguages(listOf("zh-Hant-HK")),
+        )
+        assertEquals(
+            listOf("zh-MO", "zh-Hant", "zh-Hant-HK", "zh-HK", "zh-Hant-TW", "zh-Hans", "zh-Hans-CN"),
+            expandAppleLyricsTranslationLanguages(listOf("zh-MO")),
+        )
+    }
+
+    @Test
+    fun `traditional Chinese system selects the simplified official track when it is the only Chinese one`() {
+        listOf("zh-Hant", "zh-Hant-TW", "zh-TW", "zh-Hant-HK", "zh-HK").forEach { system ->
+            assertEquals(
+                system,
+                "zh-Hans",
+                selectAppleLyricsTranslationLanguage(
+                    systemLanguage = system,
+                    availableLanguages = listOf("en-US", "zh-Hans"),
+                ),
+            )
+        }
+        assertEquals(
+            "zh-Hant-TW",
+            selectAppleLyricsTranslationLanguage(
+                systemLanguage = "zh-Hant",
+                availableLanguages = listOf("zh-Hans", "zh-Hant-TW"),
+            ),
+        )
+    }
+
+    @Test
     fun `selects Apple's region-qualified translation for a script-only system locale`() {
         assertEquals(
             "zh-Hans-CN",
