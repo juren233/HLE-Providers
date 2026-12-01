@@ -6,7 +6,6 @@
 
 package com.juren233.hle.providers.applemusic.xposed
 
-import android.util.Log
 import com.juren233.hle.providers.applemusic.xposed.diagnostics.AppleMetadataFlowDiagnostics
 import com.juren233.hyperlyricsenhanced.common.lyric.LyricMetadataKeys
 import io.github.proify.lyricon.lyric.model.Song
@@ -202,6 +201,9 @@ object PlaybackManager {
 
     /**
      * 当 Hook 捕获到歌词构建完成时调用
+     *
+     * [supplementPointer] 为 true 表示解析的是目录源/三方补充生成的原生模型：它不带 Apple 自带译文，
+     * 发布前按行接上同一首歌最近一次 Apple 原生对象解析出的译文。
      */
     fun onLyricsBuilt(
         nativeSongObj: Any,
@@ -209,6 +211,7 @@ object PlaybackManager {
         visibleSongId: String? = null,
         playbackSongId: String? = null,
         trigger: String = "",
+        supplementPointer: Boolean = false,
     ) {
         val previousSong = lastSong
         val parserAccess = lyricsParserAccess
@@ -217,13 +220,21 @@ object PlaybackManager {
             logDisplayDiagnostic(null, "skipped", "lyrics_parser_profile_missing", "source=$source")
             return
         }
-        val song = SongRepository.saveSong(nativeSongObj, parserAccess, source, trigger)
-        if (song == null) {
+        val parsedSong = SongRepository.saveSong(nativeSongObj, parserAccess, source, trigger)
+        if (parsedSong == null) {
             ProviderLogger.debug("PlaybackManager: Failed to save song.")
             logDisplayDiagnostic(null, "skipped", "lyrics_parse_failed", "source=$source")
             return
         }
-        val id = song.id?.takeIf { it.isNotBlank() } ?: return
+        val id = parsedSong.id?.takeIf { it.isNotBlank() } ?: return
+        val song = if (supplementPointer) {
+            AppleCatalogNativeTranslation.carryOver(parsedSong, lastNativeTranslatedSong)
+        } else {
+            if (source == "apple" && AppleCatalogNativeTranslation.hasTranslation(parsedSong)) {
+                lastNativeTranslatedSong = parsedSong
+            }
+            parsedSong
+        }
         val translatedLines = song.lyrics?.count { !it.translation.isNullOrBlank() } ?: 0
         val lyricLines = song.lyrics?.size ?: 0
         ProviderLogger.debug(
@@ -236,7 +247,7 @@ object PlaybackManager {
             val time = measureTimeMillis {
                 same = lastSong != song
             }
-            Log.d("PlaybackManager", "Same song check took $time ms.")
+            ProviderLogger.debug("PlaybackManager: Same song check took $time ms.")
             return@lazy same
         }
 
@@ -317,6 +328,9 @@ object PlaybackManager {
     }
 
     private var lastSong: Song? = null
+
+    /** 最近一次 Apple 原生对象（非补充模型）解析出的带译文歌词，供目录源补充模型接续译文。 */
+    private var lastNativeTranslatedSong: Song? = null
 
     /**
      * 目录源补充被撤销后，把已确认的原生歌词重新发布一份带撤销标记的版本，让核心回到

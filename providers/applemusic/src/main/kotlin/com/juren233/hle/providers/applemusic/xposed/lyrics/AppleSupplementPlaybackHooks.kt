@@ -271,6 +271,7 @@ internal fun AppleLyricsSupplementHooks.hookLyricBuildMethod() {
                         visibleSongId = visibleSongId,
                         playbackSongId = playbackSongId,
                         trigger = "build",
+                        supplementPointer = supplementPointer,
                     )
                 }
                 if (
@@ -446,7 +447,8 @@ internal fun AppleLyricsSupplementHooks.hookAppleNativeLyricsPresentation() {
                 stage = "presentation_after",
                 expectedSongId = songId,
             )
-            if (missingLyricsSupplement().isSupplementPointer(pointer)) {
+            val supplementPointer = missingLyricsSupplement().isSupplementPointer(pointer)
+            if (supplementPointer) {
                 dismissAppleLyricsLoadingOverlay(fragment)
                 ensureMissingLyricsTranslationButtonVisible(fragment)
                 scheduleSupplementActiveLineUpdate()
@@ -464,6 +466,7 @@ internal fun AppleLyricsSupplementHooks.hookAppleNativeLyricsPresentation() {
                         visibleSongId = songId,
                         playbackSongId = playbackSongId,
                         trigger = "presentation",
+                        supplementPointer = supplementPointer,
                     )
                 }
             }
