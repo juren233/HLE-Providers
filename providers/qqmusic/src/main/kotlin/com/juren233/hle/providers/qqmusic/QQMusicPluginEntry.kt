@@ -123,10 +123,17 @@ object QQMusicPluginEntry : OfficialProviderPlugin {
         Log.i(TAG, "QQ 音乐 Provider Hook 已安装: package=${host.packageName}")
     }
 
-    private class QQRuntime(
+    internal class QQRuntime(
         private val application: Application,
         private val host: OfficialProviderHost,
         private val playerPackage: String,
+        private val providerFactory: () -> LyriconProvider = {
+            LyriconFactory.createProvider(
+                context = application,
+                providerPackageName = PROVIDER_PACKAGE,
+                playerPackageName = playerPackage,
+            )
+        },
     ) {
         private val executor: ExecutorService = Executors.newSingleThreadExecutor { task ->
             Thread(task, "HLE-QQMusic-Lyrics").apply { isDaemon = true }
@@ -229,13 +236,10 @@ object QQMusicPluginEntry : OfficialProviderPlugin {
         fun start() {
             cacheDir.mkdirs()
             executor.execute { purgeLegacyCache() }
-            provider = LyriconFactory.createProvider(
-                context = application,
-                providerPackageName = PROVIDER_PACKAGE,
-                playerPackageName = playerPackage,
-            ).also {
+            provider = providerFactory().also {
                 it.register()
-                refreshDisplayPreference(it)
+                // 首次读取留在 onMetadata：此处早于 QQ 的 ApplicationLike 初始化，
+                // 提前访问 qqmusicplayer 会抢先创建单进程 MMKV 实例。
             }
             runtime = this
             if (playerPackage == QQMusicRuntimePlan.MIUI_PACKAGE) {
@@ -875,7 +879,7 @@ object QQMusicPluginEntry : OfficialProviderPlugin {
         /** 下载结果只取决于曲目本身，不含会话 ID（见 [QQMusicRecentDownload]）。 */
         private fun QQMusicLyricTrack.downloadKey(): String = "$id\u0000$title\u0000$artist"
 
-        private fun refreshDisplayPreference(provider: LyriconProvider?) {
+        internal fun refreshDisplayPreference(provider: LyriconProvider?) {
             val target = provider ?: return
             val prefs = application.getSharedPreferences("qqmusicplayer", Context.MODE_PRIVATE)
             target.player.setDisplayTranslation(prefs.getBoolean("showtranslyric", false))
