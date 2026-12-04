@@ -619,14 +619,14 @@ class AppleMusicHookProfilesTest {
         val version = AppleMusicVersion("7.0.0-beta", 1608L)
 
         assertEquals(
-            listOf("com.airbnb.epoxy.J", "com.airbnb.epoxy.K"),
+            listOf("bf7", "com.airbnb.epoxy.J", "com.airbnb.epoxy.K"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.EPOXY_FINAL_BIND,
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("w9.Q", "u8.E", "s8.F", "s8.E"),
+            listOf("hqc", "w9.Q", "u8.E", "s8.F", "s8.E"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.MEDIA_API_LOCALIZATION,
@@ -634,6 +634,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "oom",
                 "com.apple.android.music.utils.i1",
                 "com.apple.android.music.utils.l1",
                 "com.apple.android.music.utils.m1",
@@ -650,14 +651,14 @@ class AppleMusicHookProfilesTest {
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("q8.q7", "q8.r7", "q8.t7", "n7.h8", "l7.f8", "l7.e8"),
+            listOf("n0a", "q8.q7", "q8.r7", "q8.t7", "n7.h8", "l7.f8", "l7.e8"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.IN_APP_ACTION_SHEET_BINDING,
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("z0.v0", "z0.w0", "z0.r0", "z0.t0", "z0.p0", "z0.s0"),
+            listOf("ake", "z0.v0", "z0.w0", "z0.r0", "z0.t0", "z0.p0", "z0.s0"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.COMPOSE_NEVER_EQUAL_POLICY,
@@ -665,6 +666,8 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "hja",
+                "nuf",
                 "com.apple.android.music.player.A",
                 "com.apple.android.music.player.V0",
                 "com.apple.android.music.player.x",
@@ -682,7 +685,10 @@ class AppleMusicHookProfilesTest {
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("A1.D", "A1.q", "A1.E", "A1.r", "A1.F", "z1.x", "z1.m", "z1.q", "z1.i", "z1.k", "z1.s", "z1.l", "z1.t"),
+            listOf(
+                "zdl", "hta", "A1.D", "A1.q", "A1.E", "A1.r", "A1.F",
+                "z1.x", "z1.m", "z1.q", "z1.i", "z1.k", "z1.s", "z1.l", "z1.t",
+            ),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.COMPOSE_TEXT_LAYOUT,
@@ -697,6 +703,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "f9c",
                 "com.apple.android.music.common.N",
                 "com.apple.android.music.common.P",
                 "com.apple.android.music.common.O",
@@ -710,7 +717,13 @@ class AppleMusicHookProfilesTest {
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("com.apple.android.music.player.e", "com.apple.android.music.player.c", "com.apple.android.music.player.d", "com.apple.android.music.player.f"),
+            listOf(
+                "re8",
+                "com.apple.android.music.player.e",
+                "com.apple.android.music.player.c",
+                "com.apple.android.music.player.d",
+                "com.apple.android.music.player.f",
+            ),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.IN_APP_GLOBAL_METADATA_DISPATCHER,
@@ -718,6 +731,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "com.apple.android.music.player.fragment.q",
                 "com.apple.android.music.player.fragment.Z",
                 "com.apple.android.music.player.fragment.a0",
                 "com.apple.android.music.player.fragment.b0",

@@ -160,8 +160,8 @@ def verify_1607_semantics(ctx, points, profile_id=''):
     routes = [('/v1/catalog/', '/'), ('/v1/catalog/', 'ids['),
               ('/v1/catalog/', '/search'), ('/v1/catalog/', '/search/query'),
               ('/v1/editorial/', '/multiplex/'), ('/v1/editorial/', '/multirooms/')]
-    if profile_id.endswith(('-1624', '-1626')):
-        # getSearchByQuery reaches /search/query through a second executor, L3.p.b.
+    if profile_id.endswith(('-1624', '-1626', '-1629')):
+        # getSearchByQuery reaches /search/query through a second executor, L3.p.b (1629: wvc.a).
         routes = routes + [('/v1/catalog/', '/search/query')]
     executors = points['MEDIA_API_CATALOG_REQUEST_EXECUTOR']
     require(len(executors) == len(routes), '1607: all catalogue request paths are required')
@@ -211,6 +211,15 @@ def verify_1607_semantics(ctx, points, profile_id=''):
         require(any(helper.dex and any(name == 'isInitialized'
                                       for _, name, _, _ in helper.dex.code_references(helper)['methods'])
                     for helper in helpers), '1624/1626: observeAsState lost its initialization check')
+    elif profile_id.endswith('-1629'):
+        # pt6.b delegates to pt6.c, which checks isInitialized and creates the Compose state via tw3.c.
+        require(any(helper.dex and any(
+            owner == 'Ltw3;' and name == 'c'
+            for owner, name, _, _ in helper.dex.code_references(helper)['methods'])
+            for helper in helpers), '1629: observeAsState does not create the Compose state')
+        require(any(helper.dex and any(name == 'isInitialized'
+                                      for _, name, _, _ in helper.dex.code_references(helper)['methods'])
+                    for helper in helpers), '1629: observeAsState lost its initialization check')
     elif profile_id.endswith('-1622'):
         # librarypin.j.m delegates to j.l, which checks isInitialized and allocates the
         # Compose state through Bh.b.j (mutableStateOf -> z0.t1).
@@ -335,9 +344,24 @@ def verify_profile(ctx, profile):
     custom = one('APPLE_CUSTOM_TEXT_VIEW')
     names = custom['runtimeMemberNames']
     parent = binary_name(ctx.find_class(custom['className']).superclass_descriptor)
-    method(parent, names['CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD'], [], 'void', False)
-    require(any(f.type_descriptor == 'Ljava/util/concurrent/Future;'
-                for f in ctx.find_class(parent).fields), f'{parent}: Future field missing')
+    future_field = next((f for f in ctx.find_class(parent).fields
+                         if f.type_descriptor == 'Ljava/util/concurrent/Future;'), None)
+    require(future_field is not None, f'{parent}: Future field missing')
+    if profile['id'].endswith('-1629'):
+        # 1629 R8 inlined the no-arg Future resolver into onMeasure(II)V and getText().
+        require('CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD' not in names,
+                f'{custom["className"]}: 1629 inlined the CustomTextView Future resolver')
+        on_measure = method(parent, 'onMeasure', ['int', 'int'], 'void', False)
+        get_text = method(parent, 'getText', [], 'java.lang.CharSequence', False)
+        if future_field is not None:
+            future_ref = (to_dex_type(parent), future_field.name, 'Ljava/util/concurrent/Future;')
+            for inline_site in (on_measure, get_text):
+                if inline_site and inline_site.dex:
+                    refs = [(o, n, t) for o, n, t, _ in inline_site.dex.code_references(inline_site)['fields']]
+                    require(future_ref in refs,
+                            f'{parent}#{inline_site.name}: inlined Future resolution missing {future_field.name}')
+    else:
+        method(parent, names['CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD'], [], 'void', False)
     method(parent, names['CUSTOM_TEXT_VIEW_SET_TYPEFACE_METHOD'],
            ['android.graphics.Typeface', 'int'], 'void', False)
     method(custom['className'], names['CUSTOM_TEXT_VIEW_SET_TEXT_METHOD'],
@@ -440,6 +464,7 @@ def verify_profile(ctx, profile):
         row_owner = row['parameterTypeNames'][1]
         names = row['runtimeMemberNames']
         key_owner = field(row_owner, names['ALBUM_COMPOSE_ROW_KEY_FIELD'],
+                          'wrl' if profile['id'].endswith('-1629') else
                           'D7.s' if profile['id'].endswith(('-1611', '-1613', '-1614', '-1622', '-1624', '-1626')) else 'D7.q')
         if key_owner:
             field(key_owner, names['ALBUM_COMPOSE_KEY_ID_FIELD'], 'java.lang.String')
@@ -447,19 +472,26 @@ def verify_profile(ctx, profile):
     if points.get('RADIO_SEARCH_SESSION'):
         session = one('RADIO_SEARCH_SESSION')
         names = session['runtimeMemberNames']
-        kind = names['RADIO_SEARCH_SESSION_KIND_CLASS']
         api = names['RADIO_SEARCH_MEDIA_API_CLASS']
         scope = names['RADIO_SEARCH_SCOPE_CLASS']
-        wanted = [to_dex_type(x) for x in [kind, api, scope]]
+        start = one('RADIO_SEARCH_START')
+        section, catalogue = start['parameterTypeNames'][1:3]
+        if profile['id'].endswith('-1629'):
+            require('RADIO_SEARCH_SESSION_KIND_CLASS' not in names
+                    and 'RADIO_SEARCH_SESSION_KIND_FIELD' not in names,
+                    f'{session["className"]}: 1629 dropped SearchSessionType from constructor')
+            wanted = [to_dex_type(x) for x in [api, scope]]
+        else:
+            kind = names['RADIO_SEARCH_SESSION_KIND_CLASS']
+            wanted = [to_dex_type(x) for x in [kind, api, scope]]
+            field(kind, names['RADIO_SEARCH_SESSION_KIND_FIELD'], kind)
         require(any(m.name == '<init>' and m.param_types == wanted
                     for m in ctx.find_class(session['className']).methods),
                 f'{session["className"]}: isolated search constructor descriptor mismatch')
-        start = one('RADIO_SEARCH_START')
-        section, catalogue = start['parameterTypeNames'][1:3]
-        field(kind, names['RADIO_SEARCH_SESSION_KIND_FIELD'], kind)
         field(section, names['RADIO_SEARCH_ARTISTS_KIND_FIELD'], section)
         field(catalogue, names['RADIO_SEARCH_CATALOG_KIND_FIELD'], catalogue)
         method(scope, names['RADIO_SEARCH_SCOPE_CONTEXT_METHOD'], [],
+               'j05' if profile['id'].endswith('-1629') else
                'ei.e' if profile['id'].endswith(('-1622', '-1624', '-1626')) else
                'fi.f' if profile['id'].endswith(('-1611', '-1613', '-1614')) else 'fi.e', False)
 
@@ -470,7 +502,7 @@ def verify_profile(ctx, profile):
           'com.apple.android.music.player.viewmodel.PlayerLyricsViewModel')
     adapter = field(ui['className'], names['LYRICS_UI_ADAPTER_FIELD'])
     adapters = points['LYRICS_RECYCLER_ADAPTER']
-    if profile['id'].endswith(('-1613', '-1614', '-1622', '-1624', '-1626')):
+    if profile['id'].endswith(('-1613', '-1614', '-1622', '-1624', '-1626', '-1629')):
         # 1613 moved the active-line adapter next to the word adapter as siblings,
         # and the fragment field still references only the active-line one.
         require(any(adapter in [c.binary_name for c in lineage(ctx, item['className'])]
@@ -568,7 +600,10 @@ def verify_profile(ctx, profile):
                             f'{target["className"]}#{value}: missing surface member')
     # The old l1 also extends Epoxy; the captured callback owner distinguishes it.
     model = one('LISTEN_NOW_MODEL')
-    require(any(f.type_descriptor == 'Lcom/apple/android/music/listennow/ListenNowEpoxyController$R;'
+    callback_type = ('Lcom/apple/android/music/listennow/ListenNowEpoxyController$r0;'
+                     if profile['id'].endswith('-1629') else
+                     'Lcom/apple/android/music/listennow/ListenNowEpoxyController$R;')
+    require(any(f.type_descriptor == callback_type
                 for c in lineage(ctx, model['className']) for f in c.fields),
             f'{model["className"]}: not the ListenNow callback-bearing model')
     # Lyric share export: constructors, fields and member chains outside the method targets.
@@ -626,7 +661,8 @@ def verify_profile(ctx, profile):
     semantic_checks = 0
     if profile['id'] in ('am-7.0.0-beta-1607', 'am-7.0.0-beta-1609',
                          'am-7.0.0-beta-1611', 'am-7.0.0-beta-1613',
-                         'am-7.0.0-beta-1614', 'am-7.0.1-1622', 'am-7.0.2-1624', 'am-7.0.3-1626'):
+                         'am-7.0.0-beta-1614', 'am-7.0.1-1622', 'am-7.0.2-1624',
+                         'am-7.0.3-1626', 'am-7.1.0-beta-1629'):
         from verify_apple_music_1607_members import verify_consumer_members
         verify_consumer_members(ctx, points, field, method, require,
                                 version_code=int(profile['id'].rsplit('-', 1)[1]))

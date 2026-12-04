@@ -51,6 +51,36 @@ class SignatureTest(unittest.TestCase):
         self.assertEqual(1, len(matching_methods(Context(), dict(bridge, includeSynthetic=True))))
 
 
+@unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_1629_APK') and os.getenv('HLE_APPLE_PROFILE_1629_EXPORT'),
+                     'requires original 1629 APK and current Kotlin profile export')
+class Actual1629ApkMutationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ctx = ApkDexContext(os.environ['HLE_APPLE_MUSIC_1629_APK'])
+        with open(os.environ['HLE_APPLE_PROFILE_1629_EXPORT']) as stream:
+            cls.profile = json.load(stream)
+
+    def test_current_1629_profile(self):
+        result = verify_profile(self.ctx, self.profile)
+        self.assertEqual([], result['errors'])
+        self.assertGreater(result['semanticChecks'], 0)
+
+    def test_1629_structural_guards_reject_legacy_members(self):
+        custom = copy.deepcopy(self.profile)
+        custom['hookPoints']['APPLE_CUSTOM_TEXT_VIEW'][0]['runtimeMemberNames'][
+            'CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD'] = 'g'
+        self.assertTrue(any('inlined' in e for e in verify_profile(self.ctx, custom)['errors']))
+
+        session = copy.deepcopy(self.profile)
+        session['hookPoints']['RADIO_SEARCH_SESSION'][0]['runtimeMemberNames'][
+            'RADIO_SEARCH_SESSION_KIND_CLASS'] = 'com.apple.android.music.mediaapi.repository.MediaApiRepository$SearchSessionType'
+        self.assertTrue(any('SearchSessionType' in e for e in verify_profile(self.ctx, session)['errors']))
+
+        routes = copy.deepcopy(self.profile)
+        routes['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][2]['methodName'] = 'a'
+        self.assertTrue(any('wrong catalogue route' in e for e in verify_profile(self.ctx, routes)['errors']))
+
+
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_APK') and os.getenv('HLE_APPLE_PROFILE_EXPORT'),
                      'requires original APK and current Kotlin profile export')
 class ActualApkMutationTest(unittest.TestCase):

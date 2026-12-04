@@ -390,8 +390,10 @@ internal class AppleSystemFontHooks(
             hookResolver.resolveClass(AppleMusicHookPoint.APPLE_CUSTOM_TEXT_VIEW)
         }.getOrNull()
         val customTextViewClass = resolvedCustomTextView?.clazz
+        fun customTextViewMemberOrNull(member: AppleMusicRuntimeMember): String? =
+            resolvedCustomTextView?.target?.runtimeMemberNameOrNull(member)
         fun customTextViewMember(member: AppleMusicRuntimeMember): String =
-            resolvedCustomTextView?.target?.runtimeMemberName(member)
+            customTextViewMemberOrNull(member)
                 ?: error("CustomTextView runtime member unavailable: $member")
 
         runCatching {
@@ -614,31 +616,48 @@ internal class AppleSystemFontHooks(
                 java.util.concurrent.Future::class.java.isAssignableFrom(field.type)
             }?.apply { isAccessible = true }
                 ?: error("CustomTextView Future field unavailable")
-            // 不依赖 JADX 的 p301q.A 展示包名，只从真实 CustomTextView superclass 取 Future 解析方法。
-            val resolveFuture = futureOwner.declaredMethods.firstOrNull { method ->
-                method.name == customTextViewMember(
-                    AppleMusicRuntimeMember.CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD
-                ) &&
-                    method.parameterCount == 0 &&
-                    method.returnType == Void.TYPE
-            }?.apply { isAccessible = true }
-                ?: error("CustomTextView Future resolver f() unavailable")
-            hookRegistrar.installScopedHook(
-                executable = resolveFuture,
-                enter = { chain ->
-                    val view = chain.thisObject as? TextView ?: return@installScopedHook false
-                    runCatching { futureField.get(view) != null }.getOrDefault(false)
-                },
-                after = { chain, _ ->
-                    val view = chain.thisObject as? TextView ?: return@installScopedHook
-                    applyAppleSystemFontForTextView(
-                        view = view,
-                        stage = "text_future_resolved",
-                    )
-                },
-                exit = { Unit },
+            val resolveMethodName = customTextViewMemberOrNull(
+                AppleMusicRuntimeMember.CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD
             )
-            installedHooks += "CustomTextView.FutureResolver"
+            // 不依赖 JADX 的 p301q.A 展示包名，只从真实 CustomTextView superclass 取 Future 解析方法；
+            // 1629+ R8 将无参解析内联进 onMeasure(II)/getText() 时，改用这两处读取入口。
+            val resolverExecutables = if (resolveMethodName != null) {
+                listOf(
+                    futureOwner.declaredMethods.firstOrNull { method ->
+                        method.name == resolveMethodName &&
+                            method.parameterCount == 0 &&
+                            method.returnType == Void.TYPE
+                    } ?: error("CustomTextView Future resolver f() unavailable")
+                )
+            } else {
+                listOf(
+                    futureOwner.getDeclaredMethod("onMeasure", Integer.TYPE, Integer.TYPE),
+                    futureOwner.getDeclaredMethod("getText"),
+                )
+            }
+            resolverExecutables.forEach { resolveFuture ->
+                resolveFuture.isAccessible = true
+                hookRegistrar.installScopedHook(
+                    executable = resolveFuture,
+                    enter = { chain ->
+                        val view = chain.thisObject as? TextView ?: return@installScopedHook false
+                        runCatching { futureField.get(view) != null }.getOrDefault(false)
+                    },
+                    after = { chain, _ ->
+                        val view = chain.thisObject as? TextView ?: return@installScopedHook
+                        applyAppleSystemFontForTextView(
+                            view = view,
+                            stage = "text_future_resolved",
+                        )
+                    },
+                    exit = { Unit },
+                )
+            }
+            installedHooks += if (resolveMethodName != null) {
+                "CustomTextView.FutureResolver"
+            } else {
+                "CustomTextView.FutureResolverInline"
+            }
         }.onFailure { throwable ->
             failedHooks += "CustomTextView.FutureResolver:${throwable.javaClass.simpleName}"
         }

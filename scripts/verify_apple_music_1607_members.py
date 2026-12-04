@@ -8,8 +8,8 @@ The checks establish member compatibility, not execution or visual acceptance.
 
 
 def verify_consumer_members(ctx, points, field, method, require, version_code=1607):
-    # Consumer roles are unchanged in 1609/1611/1613/1614/1622/1624/1626; their Media3, lifecycle and Compose
-    # binary types moved. Keep the old APK contracts isolated from the new maps.
+    # Consumer roles are unchanged in 1609/1611/1613/1614/1622/1624/1626/1629; their Media3, lifecycle,
+    # OkHttp and Compose binary types moved. Keep the old APK contracts isolated from the new maps.
     renamed = {
         1609: {'z3.v': 'z3.w', 'z0.y0': 'z0.A0', 'z0.o1': 'z0.r1',
                'androidx.lifecycle.G': 'androidx.lifecycle.H'},
@@ -28,6 +28,9 @@ def verify_consumer_members(ctx, points, field, method, require, version_code=16
         # 1626 keeps the 1624 binary names for every mapped type (verified against the original DEX).
         1626: {'z3.v': 'z3.w', 'z0.y0': 'z0.s1', 'z0.o1': 'z0.t1',
                'androidx.lifecycle.G': 'androidx.lifecycle.H', 'kk.l': 'jk.l'},
+        # 1629 R8 flattened packages: Media3 h6d, queue entry zke, Compose state huj/iuj, LiveData hzb, OkHttp wx4.
+        1629: {'z3.v': 'h6d', 'fa.e': 'zke', 'z0.y0': 'huj', 'z0.o1': 'iuj',
+               'androidx.lifecycle.G': 'hzb', 'kk.l': 'wx4'},
     }.get(version_code)
     if renamed:
         original_field, original_method = field, method

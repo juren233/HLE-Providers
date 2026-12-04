@@ -29,7 +29,7 @@ internal class AppleStationCatalogLookup(
     private lateinit var cancel: Method
     private lateinit var scopeClass: Class<*>
     private lateinit var scopeContextName: String
-    private lateinit var sessionKind: Any
+    private var sessionKind: Any? = null
     private lateinit var catalogKind: Any
     private lateinit var artistKind: Any
 
@@ -39,15 +39,31 @@ internal class AppleStationCatalogLookup(
         val session = resolver.resolveClass(AppleMusicHookPoint.RADIO_SEARCH_SESSION)
         fun member(key: AppleMusicRuntimeMember) = session.target.runtimeMemberName(key)
         fun type(key: AppleMusicRuntimeMember) = runtime.classLoader.loadClass(member(key))
-        val sessionType = type(AppleMusicRuntimeMember.RADIO_SEARCH_SESSION_KIND_CLASS)
+        val apiType = type(AppleMusicRuntimeMember.RADIO_SEARCH_MEDIA_API_CLASS)
         scopeClass = type(AppleMusicRuntimeMember.RADIO_SEARCH_SCOPE_CLASS)
         scopeContextName = member(AppleMusicRuntimeMember.RADIO_SEARCH_SCOPE_CONTEXT_METHOD)
-        constructor = session.clazz.getDeclaredConstructor(
-            sessionType, type(AppleMusicRuntimeMember.RADIO_SEARCH_MEDIA_API_CLASS), scopeClass,
-        ).apply { isAccessible = true }
-        start = method(AppleMusicHookPoint.RADIO_SEARCH_START)
-        cancel = method(AppleMusicHookPoint.RADIO_SEARCH_CANCEL)
-        sessionKind = requireNotNull(sessionType.getField(member(AppleMusicRuntimeMember.RADIO_SEARCH_SESSION_KIND_FIELD)).get(null))
+        val sessionKindClassName = session.target.runtimeMemberNameOrNull(
+            AppleMusicRuntimeMember.RADIO_SEARCH_SESSION_KIND_CLASS
+        )
+        val threeArgConstructor = sessionKindClassName?.let { kindClassName ->
+            val sessionType = runtime.classLoader.loadClass(kindClassName)
+            runCatching {
+                session.clazz.getDeclaredConstructor(sessionType, apiType, scopeClass) to sessionType
+            }.getOrNull()
+        }
+        if (threeArgConstructor != null) {
+            constructor = threeArgConstructor.first.apply { isAccessible = true }
+            sessionKind = requireNotNull(
+                threeArgConstructor.second.getField(
+                    member(AppleMusicRuntimeMember.RADIO_SEARCH_SESSION_KIND_FIELD)
+                ).get(null)
+            )
+        } else {
+            constructor = session.clazz.getDeclaredConstructor(apiType, scopeClass).apply {
+                isAccessible = true
+            }
+            sessionKind = null
+        }
         artistKind = requireNotNull(start.parameterTypes[1].getField(member(AppleMusicRuntimeMember.RADIO_SEARCH_ARTISTS_KIND_FIELD)).get(null))
         catalogKind = requireNotNull(start.parameterTypes[2].getField(member(AppleMusicRuntimeMember.RADIO_SEARCH_CATALOG_KIND_FIELD)).get(null))
         val results = method(AppleMusicHookPoint.RADIO_SEARCH_RESPONSE_RESULTS)
@@ -124,7 +140,12 @@ internal class AppleStationCatalogLookup(
                     else -> null
                 }
             }
-            val owner = constructor.newInstance(sessionKind, access.mediaApi, scope).also { session = it }
+            val kind = sessionKind
+            val owner = if (kind != null) {
+                constructor.newInstance(kind, access.mediaApi, scope)
+            } else {
+                constructor.newInstance(access.mediaApi, scope)
+            }.also { session = it }
             val timeout = Runnable {
                 searches.remove(owner)?.let {
                     runCatching { cancel.invoke(owner) }
