@@ -88,6 +88,26 @@ internal object QQMusicNextTrackProfiles {
         songArtistMethodName = "W3",
     )
 
+    // Verified from the original QQ Music 20.9.8.8 APK DEX on 2026-12-08.
+    // Exact descriptors:
+    // Lcom/tencent/qqmusic/common/player/d;->B()Lcom/tencent/qqmusic/common/player/d;
+    // ->O()/G()Lcom/tencent/qqmusicplayerprocess/songinfo/SongInfo;
+    // SongInfo.I2()J, r3()Ljava/lang/String;, g4()Ljava/lang/String;.
+    val V20_9_8_8 = QQMusicNextTrackProfile(
+        packageName = QQMusicRuntimePlan.MOBILE_PACKAGE,
+        versionName = "20.9.8.8",
+        versionCode = 7608L,
+        cacheNamespace = "qqmusic-mobile",
+        managerClassName = "com.tencent.qqmusic.common.player.d",
+        singletonMethodName = "B",
+        currentSongMethodName = "O",
+        nextSongMethodName = "G",
+        songInfoClassName = "com.tencent.qqmusicplayerprocess.songinfo.SongInfo",
+        songIdMethodName = "I2",
+        songTitleMethodName = "r3",
+        songArtistMethodName = "g4",
+    )
+
     // Verified from the original QQ Music HD 6.12.0.5 APK DEX on 2026-08-11.
     // Exact descriptors:
     // Lcom/tencent/qqmusic/qplayer/core/player/MusicPlayerHelper;
@@ -131,7 +151,7 @@ internal object QQMusicNextTrackProfiles {
         songArtistMethodName = "getSingerName",
     )
 
-    private val profiles = listOf(V20_6_5_8, V20_7_5_8, HD_V6_12_0_5, MIUI_V4_44_0_9)
+    private val profiles = listOf(V20_6_5_8, V20_7_5_8, V20_9_8_8, HD_V6_12_0_5, MIUI_V4_44_0_9)
 
     fun resolve(
         packageName: String,
@@ -150,9 +170,9 @@ internal class QQMusicNextTrackResolver private constructor(
     private val singletonMethod: Method,
     private val currentSongMethod: Method,
     private val nextSongMethod: Method,
-    private val songIdMethod: Method,
+    private val songIdMethod: Method?,
     private val songTitleMethod: Method,
-    private val songArtistMethod: Method,
+    private val songArtistMethod: Method?,
 ) : QQMusicQueueSnapshotSource {
     override fun resolve(): QQMusicQueueSnapshot? {
         val manager = singletonMethod.invoke(null) ?: return null
@@ -161,10 +181,14 @@ internal class QQMusicNextTrackResolver private constructor(
         return QQMusicQueueSnapshot(current, next)
     }
 
-    private fun toTrack(value: Any): QQMusicTrackSnapshot {
-        val directId = runCatching { (songIdMethod.invoke(value) as Number).toLong().toString() }.getOrNull()
+    internal fun toTrack(value: Any): QQMusicTrackSnapshot {
+        val directId = songIdMethod?.let { method ->
+            runCatching { (method.invoke(value) as Number).toLong().toString() }.getOrNull()
+        }
         val directTitle = runCatching { songTitleMethod.invoke(value) as? String }.getOrNull()?.trim()
-        val directArtist = runCatching { songArtistMethod.invoke(value) as? String }.getOrNull()?.trim()
+        val directArtist = songArtistMethod?.let { method ->
+            runCatching { method.invoke(value) as? String }.getOrNull()?.trim()
+        }
         // 小米音乐 qqmusicsdk 未混淆的 getSongMid()/getSongMediaMid()：与 MediaSession
         // MEDIA_ID 精确绑定，车载歌词把元数据标题改写成歌词行时仍能识别同一首歌。
         // 真机实测 4.44.0.9 songMid 可能为空，故再取 getSongMediaMid() 与时长兜底
@@ -178,7 +202,7 @@ internal class QQMusicNextTrackResolver private constructor(
             (value.javaClass.getMethod("getDuration").invoke(value) as? Number)?.toLong() ?: 0L
         }.getOrNull() ?: 0L
 
-        if (!directId.isNullOrEmpty() && !directTitle.isNullOrEmpty()) {
+        if (!directId.isNullOrEmpty() && !directTitle.isNullOrEmpty() && songArtistMethod != null) {
             return QQMusicTrackSnapshot(
                 id = directId,
                 title = directTitle,
@@ -188,32 +212,113 @@ internal class QQMusicNextTrackResolver private constructor(
             )
         }
 
-        // Fallback 1: SongInfo.shortMessage() parse
         val fromShortMessage = runCatching { parseFromShortMessage(value) }.getOrNull()
-        if (fromShortMessage != null && fromShortMessage.id.isNotEmpty() && fromShortMessage.title.isNotEmpty()) {
-            return fromShortMessage.copy(songMid = songMid, duration = duration)
-        }
-
-        // Fallback 2: Direct field reflection (field b: Long)
-        val fieldId = runCatching {
-            val field = value.javaClass.getDeclaredField("b").apply { isAccessible = true }
-            (field.get(value) as? Number)?.toLong()?.toString()
-        }.getOrNull()
+        val resolvedId = directId?.takeIf(String::isNotEmpty)
+            ?: fromShortMessage?.id?.takeIf(String::isNotEmpty)
+            ?: reflectSongIdField(value).orEmpty()
+        val resolvedTitle = directTitle?.takeIf(String::isNotEmpty) ?: fromShortMessage?.title.orEmpty()
+        val resolvedArtist = directArtist ?: resolveFallbackArtist(value, fromShortMessage?.artist)
 
         return QQMusicTrackSnapshot(
-            id = directId ?: fieldId ?: "",
-            title = directTitle.orEmpty(),
-            artist = directArtist.orEmpty(),
+            id = resolvedId,
+            title = resolvedTitle,
+            artist = resolvedArtist,
             songMid = songMid,
             duration = duration,
         )
     }
 
     companion object {
+        private const val MOBILE_ANCHOR_CLASS_PREFIX = "com.tencent.qqmusic.common.player."
+        private const val MOBILE_ANCHOR_STRING = "MusicPlayerHelper CAN'T use in Play Process"
+        private const val BASIC_SONG_PRO_CLASS_NAME =
+            "com.tencent.qqmusicplayerprocess.songinfo.module.extension.BasicSongPro"
+        private const val ID3_CLASS_NAME =
+            "com.tencent.qqmusicplayerprocess.songinfo.definition.ID3"
+
         private val SHORT_MESSAGE_REGEX = Regex(
             """id\s*=\s*(\d+)\s+name\s*=\s*(.*?)\s+singer\s*=\s*(.*?)\s+tmpPlayKey\s*=""",
             RegexOption.DOT_MATCHES_ALL,
         )
+        private val ID3_TO_STRING_REGEX = Regex(
+            """^\[title=.*?,\s*album=(.*?),\s*artist=(.*)\]$""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
+
+        private fun reflectSongIdField(value: Any): String? = runCatching {
+            val field = value.javaClass.getDeclaredField("b").apply { isAccessible = true }
+            (field.get(value) as? Number)?.toLong()?.toString()
+        }.getOrNull()
+
+        private fun resolveFallbackArtist(value: Any, shortMessageArtist: String?): String {
+            val id3Info = runCatching { extractId3ArtistAndAlbum(value) }.getOrNull()
+            return mergeShortMessageAndId3Artist(
+                shortMessageArtist = shortMessageArtist,
+                id3Album = id3Info?.second,
+                id3Artist = id3Info?.first,
+            )
+        }
+
+        private fun extractId3ArtistAndAlbum(value: Any): Pair<String?, String?>? {
+            val basicSongProMethod = value.javaClass.declaredMethods.firstOrNull { method ->
+                !Modifier.isStatic(method.modifiers) &&
+                    method.parameterCount == 0 &&
+                    method.returnType.name == BASIC_SONG_PRO_CLASS_NAME
+            } ?: return null
+            val basicSongPro = basicSongProMethod.apply { isAccessible = true }.invoke(value)
+                ?: return null
+            val id3 = findId3Instance(basicSongPro) ?: return null
+            val match = ID3_TO_STRING_REGEX.matchEntire(id3.toString()) ?: return null
+            val album = match.groupValues[1]
+            val artist = match.groupValues[2]
+            return artist to album
+        }
+
+        private fun findId3Instance(basicSongPro: Any): Any? {
+            val id3Getter = basicSongPro.javaClass.methods.firstOrNull { method ->
+                !Modifier.isStatic(method.modifiers) &&
+                    method.parameterCount == 0 &&
+                    method.returnType.name == ID3_CLASS_NAME
+            }
+            if (id3Getter != null) {
+                return id3Getter.apply { isAccessible = true }.invoke(basicSongPro)
+            }
+            var currentClass: Class<*>? = basicSongPro.javaClass
+            while (currentClass != null && currentClass != Any::class.java) {
+                val field = currentClass.declaredFields.firstOrNull { candidate ->
+                    !Modifier.isStatic(candidate.modifiers) && candidate.type.name == ID3_CLASS_NAME
+                }
+                if (field != null) {
+                    return field.apply { isAccessible = true }.get(basicSongPro)
+                }
+                currentClass = currentClass.superclass
+            }
+            return null
+        }
+
+        internal fun mergeShortMessageAndId3Artist(
+            shortMessageArtist: String?,
+            id3Album: String?,
+            id3Artist: String?,
+        ): String {
+            val cleanId3Artist = id3Artist?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "未知歌手" && it != "未知主播" }
+            val cleanId3Album = id3Album?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "未知专辑" }
+            if (shortMessageArtist != null) {
+                val trimmedRaw = shortMessageArtist.trim()
+                if (cleanId3Artist != null &&
+                    (trimmedRaw == cleanId3Artist || trimmedRaw.startsWith("$cleanId3Artist·"))
+                ) {
+                    return cleanId3Artist
+                }
+                if (cleanId3Album != null && trimmedRaw.endsWith("·$cleanId3Album")) {
+                    return trimmedRaw.removeSuffix("·$cleanId3Album").trim()
+                }
+                return trimmedRaw
+            }
+            return cleanId3Artist ?: id3Artist?.trim().orEmpty()
+        }
 
         internal fun parseFromShortMessage(value: Any): QQMusicTrackSnapshot? {
             val shortMessageMethod = runCatching {
@@ -261,6 +366,145 @@ internal class QQMusicNextTrackResolver private constructor(
                 isStatic = isStatic,
             )
             val cacheNamespace = profile.cacheNamespace
+            val songInfo = profile.songInfoClassName
+            val isMobile = profile.packageName == QQMusicRuntimePlan.MOBILE_PACKAGE
+            if (isMobile) {
+                val isExactMatch =
+                    profile.versionName == versionName && profile.versionCode == versionCode
+                val anchorKey = "$cacheNamespace-player-anchor-v5"
+                val managerType = OfficialProviderDexTypeReference(
+                    queryCacheKey = "$cacheNamespace-player-singleton-v5",
+                    source = OfficialProviderDexTypeSource.RETURN_TYPE,
+                )
+                val songInfoType = OfficialProviderDexTypeReference(
+                    queryCacheKey = "$cacheNamespace-current-song-v5",
+                    source = OfficialProviderDexTypeSource.RETURN_TYPE,
+                )
+                if (isExactMatch) {
+                    return listOf(
+                        OfficialProviderDexMethodQuery(
+                            cacheKey = managerType.queryCacheKey,
+                            preferredTarget = target(
+                                profile.managerClassName,
+                                profile.singletonMethodName,
+                                profile.managerClassName,
+                                isStatic = true,
+                            ),
+                            declaringClassName = profile.managerClassName,
+                            parameterTypeNames = emptyList(),
+                            returnTypeMatchesDeclaringClass = true,
+                            isStatic = true,
+                        ),
+                        OfficialProviderDexMethodQuery(
+                            cacheKey = songInfoType.queryCacheKey,
+                            preferredTarget = target(
+                                profile.managerClassName,
+                                profile.currentSongMethodName,
+                                songInfo,
+                            ),
+                            declaringClassReference = managerType,
+                            requiredInvokedMethodNames = listOf("getPlaySong"),
+                            parameterTypeNames = emptyList(),
+                            returnTypeName = songInfo,
+                            isStatic = false,
+                        ),
+                        OfficialProviderDexMethodQuery(
+                            cacheKey = "$cacheNamespace-next-song-v5",
+                            preferredTarget = target(
+                                profile.managerClassName,
+                                profile.nextSongMethodName,
+                                songInfo,
+                            ),
+                            declaringClassReference = managerType,
+                            requiredInvokedMethodNames = listOf("getNextSong"),
+                            parameterTypeNames = emptyList(),
+                            returnTypeReference = songInfoType,
+                            isStatic = false,
+                        ),
+                        OfficialProviderDexMethodQuery(
+                            cacheKey = "$cacheNamespace-song-id-v5",
+                            preferredTarget = target(songInfo, profile.songIdMethodName, "long"),
+                            declaringClassReference = songInfoType,
+                            parameterTypeNames = emptyList(),
+                            returnTypeName = "long",
+                            isStatic = false,
+                        ),
+                        OfficialProviderDexMethodQuery(
+                            cacheKey = "$cacheNamespace-song-title-v5",
+                            preferredTarget = target(
+                                songInfo,
+                                profile.songTitleMethodName,
+                                "java.lang.String",
+                            ),
+                            declaringClassReference = songInfoType,
+                            parameterTypeNames = emptyList(),
+                            returnTypeName = "java.lang.String",
+                            isStatic = false,
+                        ),
+                        OfficialProviderDexMethodQuery(
+                            cacheKey = "$cacheNamespace-song-artist-v5",
+                            preferredTarget = target(
+                                songInfo,
+                                profile.songArtistMethodName,
+                                "java.lang.String",
+                            ),
+                            declaringClassReference = songInfoType,
+                            parameterTypeNames = emptyList(),
+                            returnTypeName = "java.lang.String",
+                            isStatic = false,
+                        ),
+                    )
+                }
+                // Unknown future mobile version: never emit unverified preferredTarget aliases,
+                // and only emit DexKit queries whose predicates uniquely disambiguate in DEX.
+                // SongInfo ID / artist are omitted and resolved via field b + shortMessage / ID3.
+                val anchorType = OfficialProviderDexTypeReference(
+                    queryCacheKey = anchorKey,
+                    source = OfficialProviderDexTypeSource.DECLARING_CLASS,
+                )
+                return listOf(
+                    OfficialProviderDexMethodQuery(
+                        cacheKey = anchorKey,
+                        declaringClassNamePrefix = MOBILE_ANCHOR_CLASS_PREFIX,
+                        requiredStrings = listOf(MOBILE_ANCHOR_STRING),
+                        parameterTypeNames = emptyList(),
+                        returnTypeName = "void",
+                        isStatic = false,
+                    ),
+                    OfficialProviderDexMethodQuery(
+                        cacheKey = managerType.queryCacheKey,
+                        declaringClassReference = anchorType,
+                        parameterTypeNames = emptyList(),
+                        returnTypeMatchesDeclaringClass = true,
+                        isStatic = true,
+                    ),
+                    OfficialProviderDexMethodQuery(
+                        cacheKey = songInfoType.queryCacheKey,
+                        declaringClassReference = managerType,
+                        requiredInvokedMethodNames = listOf("getPlaySong"),
+                        parameterTypeNames = emptyList(),
+                        returnTypeName = songInfo,
+                        isStatic = false,
+                    ),
+                    OfficialProviderDexMethodQuery(
+                        cacheKey = "$cacheNamespace-next-song-v5",
+                        declaringClassReference = managerType,
+                        requiredInvokedMethodNames = listOf("getNextSong"),
+                        parameterTypeNames = emptyList(),
+                        returnTypeReference = songInfoType,
+                        isStatic = false,
+                    ),
+                    OfficialProviderDexMethodQuery(
+                        cacheKey = "$cacheNamespace-song-title-v5",
+                        declaringClassReference = songInfoType,
+                        requiredCallerMethodNames = listOf("shortMessage", "toString"),
+                        parameterTypeNames = emptyList(),
+                        returnTypeName = "java.lang.String",
+                        isStatic = false,
+                    ),
+                )
+            }
+
             val managerType = OfficialProviderDexTypeReference(
                 queryCacheKey = "$cacheNamespace-player-singleton-v4",
                 source = OfficialProviderDexTypeSource.RETURN_TYPE,
@@ -269,9 +513,7 @@ internal class QQMusicNextTrackResolver private constructor(
                 queryCacheKey = "$cacheNamespace-current-song-v4",
                 source = OfficialProviderDexTypeSource.RETURN_TYPE,
             )
-            val songInfo = profile.songInfoClassName
             val isHd = profile.packageName == QQMusicRuntimePlan.HD_PACKAGE
-            val isMiui = profile.packageName == QQMusicRuntimePlan.MIUI_PACKAGE
             return listOf(
                 OfficialProviderDexMethodQuery(
                     cacheKey = managerType.queryCacheKey,
@@ -281,14 +523,7 @@ internal class QQMusicNextTrackResolver private constructor(
                         profile.managerClassName,
                         isStatic = true,
                     ),
-                    declaringClassName = profile.managerClassName.takeIf { isHd || isMiui },
-                    declaringClassNamePrefix = "com.tencent.qqmusic.common.player."
-                        .takeUnless { isHd || isMiui },
-                    requiredStrings = if (isHd || isMiui) {
-                        emptyList()
-                    } else {
-                        listOf("MusicPlayerHelper CAN'T use in Play Process")
-                    },
+                    declaringClassName = profile.managerClassName,
                     parameterTypeNames = emptyList(),
                     returnTypeMatchesDeclaringClass = true,
                     isStatic = true,
@@ -301,11 +536,6 @@ internal class QQMusicNextTrackResolver private constructor(
                         songInfo,
                     ).takeUnless { isHd },
                     declaringClassReference = managerType,
-                    requiredInvokedMethodNames = if (isHd || isMiui) {
-                        emptyList()
-                    } else {
-                        listOf("getPlaySong")
-                    },
                     requiredCallerMethodNames = if (isHd) {
                         listOf("getCurrentSongInfo")
                     } else {
@@ -328,11 +558,6 @@ internal class QQMusicNextTrackResolver private constructor(
                         songInfo,
                     ).takeUnless { isHd },
                     declaringClassReference = managerType,
-                    requiredInvokedMethodNames = if (isHd || isMiui) {
-                        emptyList()
-                    } else {
-                        listOf("getNextSong")
-                    },
                     requiredCallerMethodNames = if (isHd) {
                         listOf("getNextSongInfo")
                     } else {
@@ -372,10 +597,48 @@ internal class QQMusicNextTrackResolver private constructor(
         fun create(
             application: Application,
             targets: List<OfficialProviderMethodTarget>,
+        ): QQMusicNextTrackResolver = create(application.classLoader, targets)
+
+        internal fun create(
+            loader: ClassLoader,
+            targets: List<OfficialProviderMethodTarget>,
         ): QQMusicNextTrackResolver {
-            require(targets.size == 6) { "QQ 音乐下一首目标数量错误" }
-            val loader = application.classLoader
+            require(targets.size == 5 || targets.size == 6) { "QQ 音乐下一首目标数量错误" }
             val methods = targets.map { it.toMethod(loader) }
+            if (methods.size == 5) {
+                val playerAnchorMethod = methods[0]
+                val singletonMethod = methods[1]
+                val currentSongMethod = methods[2]
+                val nextSongMethod = methods[3]
+                val songTitleMethod = methods[4]
+                val managerClass = singletonMethod.returnType
+                val songInfoClass = currentSongMethod.returnType
+
+                require(!Modifier.isStatic(playerAnchorMethod.modifiers))
+                require(playerAnchorMethod.parameterCount == 0)
+                require(playerAnchorMethod.returnType == Void.TYPE)
+                require(playerAnchorMethod.declaringClass == managerClass)
+                require(Modifier.isStatic(singletonMethod.modifiers))
+                require(singletonMethod.parameterCount == 0)
+                require(singletonMethod.declaringClass == managerClass)
+                require(currentSongMethod.declaringClass == managerClass)
+                require(nextSongMethod.declaringClass == managerClass)
+                require(!Modifier.isStatic(currentSongMethod.modifiers) && currentSongMethod.parameterCount == 0)
+                require(!Modifier.isStatic(nextSongMethod.modifiers) && nextSongMethod.parameterCount == 0)
+                require(nextSongMethod.returnType == songInfoClass)
+                require(songTitleMethod.declaringClass == songInfoClass)
+                require(!Modifier.isStatic(songTitleMethod.modifiers) && songTitleMethod.parameterCount == 0)
+                require(songTitleMethod.returnType == String::class.java)
+                return QQMusicNextTrackResolver(
+                    singletonMethod = singletonMethod,
+                    currentSongMethod = currentSongMethod,
+                    nextSongMethod = nextSongMethod,
+                    songIdMethod = null,
+                    songTitleMethod = songTitleMethod,
+                    songArtistMethod = null,
+                )
+            }
+
             val singletonMethod = methods[0]
             val currentSongMethod = methods[1]
             val nextSongMethod = methods[2]
@@ -403,12 +666,12 @@ internal class QQMusicNextTrackResolver private constructor(
             require(songTitleMethod.returnType == String::class.java)
             require(songArtistMethod.returnType == String::class.java)
             return QQMusicNextTrackResolver(
-                singletonMethod,
-                currentSongMethod,
-                nextSongMethod,
-                songIdMethod,
-                songTitleMethod,
-                songArtistMethod,
+                singletonMethod = singletonMethod,
+                currentSongMethod = currentSongMethod,
+                nextSongMethod = nextSongMethod,
+                songIdMethod = songIdMethod,
+                songTitleMethod = songTitleMethod,
+                songArtistMethod = songArtistMethod,
             )
         }
 
