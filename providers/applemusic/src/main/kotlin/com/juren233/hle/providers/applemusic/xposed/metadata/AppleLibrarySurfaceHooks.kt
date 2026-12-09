@@ -17,6 +17,24 @@ import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
+internal fun resolveComposeNeverEqualPolicySingleton(policyClass: Class<*>): Any? {
+    val candidates = policyClass.declaredFields
+        .filter { field ->
+            Modifier.isStatic(field.modifiers) &&
+                policyClass.isAssignableFrom(field.type)
+        }
+        .mapNotNull { field ->
+            field.isAccessible = true
+            field.get(null)
+        }
+    if (candidates.size == 1) return candidates.single()
+    // 1631 R8 folds an unrelated singleton onto zke with another static field of type zke;
+    // NeverEqualPolicy distinguishes its live instance via toString().
+    return candidates.singleOrNull { candidate ->
+        runCatching { candidate.toString() }.getOrNull() == "NeverEqualPolicy"
+    }
+}
+
 internal class AppleLibrarySurfaceHooks(
     internal val runtime: AppleMusicProviderRuntime,
     private val metadataStore: AppleMetadataOverrideStore,
@@ -490,14 +508,7 @@ internal class AppleLibrarySurfaceHooks(
                 AppleMusicHookPoint.COMPOSE_NEVER_EQUAL_POLICY
             ).firstOrNull()?.clazz
                 ?: error("Compose NeverEqualPolicy class unavailable")
-            composeNeverEqualPolicy = neverEqualPolicyClass
-                .declaredFields
-                .singleOrNull { field ->
-                    Modifier.isStatic(field.modifiers) &&
-                        neverEqualPolicyClass.isAssignableFrom(field.type)
-                }
-                ?.apply { isAccessible = true }
-                ?.get(null)
+            composeNeverEqualPolicy = resolveComposeNeverEqualPolicySingleton(neverEqualPolicyClass)
                 ?: error("Compose NeverEqualPolicy singleton unavailable")
             val recentItemsMethod = resolvedContent.target.runtimeMemberName(
                 AppleMusicRuntimeMember.LIBRARY_RECENT_ITEMS_LIVE_RESULT_METHOD
