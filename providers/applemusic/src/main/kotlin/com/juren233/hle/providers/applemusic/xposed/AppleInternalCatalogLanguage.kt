@@ -248,9 +248,31 @@ internal fun artistCacheKey(
 
 internal fun storefrontFromContentPath(pathSegments: List<String>): String? = when {
     pathSegments.size >= 3 && pathSegments[0] == "v1" &&
-        pathSegments[1] in setOf("catalog", "editorial", "recommendations") ->
+        pathSegments[1] in setOf("catalog", "editorial", "recommendations", "concerts") ->
         pathSegments[2].takeIf { it.length == 2 }
     else -> null
+}
+
+/**
+ * 匹配无 2 位国家码路径段的只读个性化/推荐内容接口，使其在 HTTP 拦截器中也能改写
+ * `l` 查询参数与本地化请求头；同时严格排除账号播放、歌词、storefront、曲库导入及社交路径。
+ */
+internal fun isPersonalizedContentLocalizationPath(pathSegments: List<String>): Boolean {
+    if (pathSegments.firstOrNull() != "v1") return false
+    if (isAccountScopedPlaybackPath(pathSegments) || isAppleLyricsRequestPath(pathSegments)) {
+        return false
+    }
+    val second = pathSegments.getOrNull(1) ?: return false
+    if (second == "recommendations") {
+        val third = pathSegments.getOrNull(2) ?: return false
+        return third.length != 2
+    }
+    if (second != "me") return false
+    return when (pathSegments.getOrNull(2)) {
+        "recommendations", "music-summaries" -> true
+        "recent" -> pathSegments.getOrNull(3) in setOf("played", "radio-stations")
+        else -> false
+    }
 }
 
 internal fun isAccountScopedPlaybackPath(pathSegments: List<String>): Boolean =

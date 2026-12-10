@@ -80,6 +80,10 @@ class Actual1629ApkMutationTest(unittest.TestCase):
         routes['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][2]['methodName'] = 'a'
         self.assertTrue(any('wrong catalogue route' in e for e in verify_profile(self.ctx, routes)['errors']))
 
+        batch = copy.deepcopy(self.profile)
+        batch['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][1]['parameterTypeNames'][4] = 'java.util.LinkedHashMap'
+        self.assertTrue(any('idsMap(java.util.Map)' in e for e in verify_profile(self.ctx, batch)['errors']))
+
 
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_1631_APK') and os.getenv('HLE_APPLE_PROFILE_1631_EXPORT'),
                      'requires original 1631 APK and current Kotlin profile export')
@@ -110,9 +114,25 @@ class Actual1631ApkMutationTest(unittest.TestCase):
         routes['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][2]['methodName'] = 'a'
         self.assertTrue(any('wrong catalogue route' in e for e in verify_profile(self.ctx, routes)['errors']))
 
+        batch = copy.deepcopy(self.profile)
+        batch['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][1]['parameterTypeNames'][4] = 'java.util.LinkedHashMap'
+        self.assertTrue(any('idsMap(java.util.Map)' in e for e in verify_profile(self.ctx, batch)['errors']))
+
         sheet = copy.deepcopy(self.profile)
         sheet['hookPoints']['IN_APP_ACTION_SHEET_BINDING'][0]['className'] = 'fc7'
         self.assertTrue(any('action sheet binding' in e for e in verify_profile(self.ctx, sheet)['errors']))
+
+        listen_now = copy.deepcopy(self.profile)
+        listen_now['hookPoints']['LISTEN_NOW_MODEL'][0]['runtimeMemberNames']['LISTEN_NOW_MODEL_TITLE_FIELD'] = 'L'
+        self.assertTrue(any('xvk.L' in e for e in verify_profile(self.ctx, listen_now)['errors']))
+
+        extra = copy.deepcopy(self.profile)
+        extra['hookPoints']['LISTEN_NOW_EXTRA_MODELS'][0]['runtimeMemberNames']['LISTEN_NOW_MODEL_TITLE_FIELD'] = 'L'
+        self.assertTrue(any('kgg.L' in e for e in verify_profile(self.ctx, extra)['errors']))
+
+        header = copy.deepcopy(self.profile)
+        header['hookPoints']['LISTEN_NOW_SECTION_HEADER_MODEL'][0]['runtimeMemberNames']['LISTEN_NOW_HEADER_TITLE_FIELD'] = 'x'
+        self.assertTrue(any('jne.x' in e for e in verify_profile(self.ctx, header)['errors']))
 
 
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_APK') and os.getenv('HLE_APPLE_PROFILE_EXPORT'),

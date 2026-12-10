@@ -80,9 +80,12 @@ internal class AppleDataBindingMetadataHooks(
     @Volatile
     private var setVariableMethod: Method? = null
     @Volatile
+    private var brClass: Class<*>? = null
+    @Volatile
     private var titleVariableId: Int? = null
     @Volatile
     private var subtitleVariableId: Int? = null
+    private val resolvedVariableIds = ConcurrentHashMap<String, Int>()
 
     fun installDataBindingHooks() {
         runCatching {
@@ -100,6 +103,8 @@ internal class AppleDataBindingMetadataHooks(
             val brResolved = checkNotNull(classesByRole["br"])
             bindingBaseClass = bindingClass
             recyclerViewClass = classesByRole["recycler"]?.clazz
+            brClass = brResolved.clazz
+            resolvedVariableIds.clear()
             val registrationMethod = AppleReflection.findMethod(
                 bindingClass,
                 bindingResolved.target.runtimeMemberName(
@@ -181,8 +186,10 @@ internal class AppleDataBindingMetadataHooks(
             invalidateAllMethod = null
             executePendingBindingsMethod = null
             setVariableMethod = null
+            brClass = null
             titleVariableId = null
             subtitleVariableId = null
+            resolvedVariableIds.clear()
             bindingBaseClass = null
             ProviderLogger.error("Apple Music 资料库精确重绑定 Hook 安装失败", it)
         }
@@ -404,6 +411,33 @@ internal class AppleDataBindingMetadataHooks(
             titleApplied = setVariableValue(titleVariableId, values.title),
             subtitleApplied = setVariableValue(subtitleVariableId, values.subtitle),
         )
+    }
+
+    /** 按 BR 静态字段名写入单个绑定变量，字段缺失或布局未声明该变量时返回 false。 */
+    fun applyVariableByName(
+        binding: Any,
+        variableName: String,
+        value: Any?,
+    ): Boolean {
+        if (value == null) return false
+        val setVariable = setVariableMethod ?: return false
+        val variableId = resolveVariableId(variableName) ?: return false
+        return runCatching { setVariable.invoke(binding, variableId, value) == true }
+            .getOrDefault(false)
+    }
+
+    private fun resolveVariableId(variableName: String): Int? {
+        when (variableName) {
+            "title" -> titleVariableId?.let { return it }
+            "subtitle" -> subtitleVariableId?.let { return it }
+        }
+        val clazz = brClass ?: return null
+        val cached = resolvedVariableIds.computeIfAbsent(variableName) { name ->
+            runCatching {
+                clazz.getDeclaredField(name).apply { isAccessible = true }.getInt(null)
+            }.getOrDefault(-1)
+        }
+        return cached.takeIf { it >= 0 }
     }
 
     fun invalidate(binding: Any) {

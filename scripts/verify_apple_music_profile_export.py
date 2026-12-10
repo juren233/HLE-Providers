@@ -168,6 +168,16 @@ def verify_1607_semantics(ctx, points, profile_id=''):
     for target, route in zip(executors, routes):
         require(set(route) <= references(target)['strings'],
                 f'{target["className"]}#{target["methodName"]}: wrong catalogue route, expected {route}')
+    if profile_id.endswith(('-1629', '-1631')) and len(executors) > 1:
+        batch_params = executors[1].get('parameterTypeNames') or []
+        require(
+            len(batch_params) >= 6
+            and batch_params[4] == 'java.util.Map'
+            and batch_params[5] == 'java.util.LinkedHashMap',
+            f'{executors[1]["className"]}#{executors[1]["methodName"]}: '
+            f'expected idsMap(java.util.Map) at [4] and queryParams(java.util.LinkedHashMap) at [5], '
+            f'got {batch_params}',
+        )
     require({'/songs/', '/syllable-lyrics', '/v1/catalog/'} <= references(one('LYRICS_NETWORK_REQUEST'))['strings'],
             '1607: lyrics request does not build the native syllable-lyrics URL')
 
@@ -609,6 +619,53 @@ def verify_profile(ctx, profile):
     require(any(f.type_descriptor == callback_type
                 for c in lineage(ctx, model['className']) for f in c.fields),
             f'{model["className"]}: not the ListenNow callback-bearing model')
+    for fname in model.get('runtimeMemberNames', {}).values():
+        field(model['className'], fname, 'java.lang.String')
+    if points.get('LISTEN_NOW_EXTRA_BOUND_LISTENERS'):
+        extra_listeners = points['LISTEN_NOW_EXTRA_BOUND_LISTENERS']
+        require(len(extra_listeners) == 5,
+                f'LISTEN_NOW_EXTRA_BOUND_LISTENERS: expected 5 listeners, got {len(extra_listeners)}')
+        for listener_target in extra_listeners:
+            has_entity = any(
+                f.type_descriptor == 'Lcom/apple/android/music/mediaapi/models/MediaEntity;'
+                for c in lineage(ctx, listener_target['className']) for f in c.fields
+            )
+            require(has_entity, f'{listener_target["className"]}: missing MediaEntity field')
+        extra_models = points.get('LISTEN_NOW_EXTRA_MODELS', [])
+        require(len(extra_models) == 5,
+                f'LISTEN_NOW_EXTRA_MODELS: expected 5 models, got {len(extra_models)}')
+        vdb_set_var = ('Landroidx/databinding/ViewDataBinding;', 'l0', ('I', 'Ljava/lang/Object;'), 'Z')
+        for extra_model in extra_models:
+            owner = extra_model['className']
+            supers = [c.superclass_descriptor for c in lineage(ctx, owner) if c.superclass_descriptor]
+            require('Lkd5;' in supers, f'{owner}: does not extend Lkd5;')
+            bind_methods = matching_methods(ctx, dict(
+                className=owner,
+                parameterTypeNames=['androidx.databinding.ViewDataBinding'],
+                returnTypeName='void',
+                isStatic=False,
+            ))
+            require(len(bind_methods) == 1 and bind_methods[0].dex is not None
+                    and vdb_set_var in bind_methods[0].dex.code_references(bind_methods[0])['methods'],
+                    f'{owner}: missing DataBinding bind method calling ViewDataBinding.l0')
+            for fname in extra_model.get('runtimeMemberNames', {}).values():
+                field(owner, fname, 'java.lang.String')
+    if points.get('LISTEN_NOW_SECTION_HEADER_MODEL'):
+        header_targets = points['LISTEN_NOW_SECTION_HEADER_MODEL']
+        require(len(header_targets) == 2,
+                f'LISTEN_NOW_SECTION_HEADER_MODEL: expected 2 bind methods (I/H), got {len(header_targets)}')
+        vdb_set_var = ('Landroidx/databinding/ViewDataBinding;', 'l0', ('I', 'Ljava/lang/Object;'), 'Z')
+        for header_target in header_targets:
+            found_hdr = matching_methods(ctx, header_target)
+            require(len(found_hdr) == 1 and found_hdr[0].dex is not None
+                    and vdb_set_var in found_hdr[0].dex.code_references(found_hdr[0])['methods'],
+                    f'{header_target["className"]}#{header_target.get("methodName")}: '
+                    f'section header bind method does not call ViewDataBinding.l0')
+            names = header_target.get('runtimeMemberNames', {})
+            field(header_target['className'], names['LISTEN_NOW_HEADER_TITLE_FIELD'],
+                  'android.text.SpannableString')
+            field(header_target['className'], names['LISTEN_NOW_HEADER_SUBTITLE_FIELD'],
+                  'java.lang.String')
     # Lyric share export: constructors, fields and member chains outside the method targets.
     if points.get('LYRICS_SHARE_DESTINATION_LIST'):
         def constructor(owner, params):

@@ -19,6 +19,7 @@ import com.juren233.hle.providers.applemusic.xposed.CatalogRequestLocalization
 import com.juren233.hle.providers.applemusic.xposed.applyContentUiLanguage
 import com.juren233.hle.providers.applemusic.xposed.accountStorefrontForPlaybackRequest
 import com.juren233.hle.providers.applemusic.xposed.isAccountScopedPlaybackPath
+import com.juren233.hle.providers.applemusic.xposed.isPersonalizedContentLocalizationPath
 import com.juren233.hle.providers.applemusic.xposed.storefrontFromContentPath
 import com.juren233.hle.providers.applemusic.xposed.localizedStorefrontHeaderValue
 import com.juren233.hle.providers.applemusic.xposed.storefrontForContentUiLanguage
@@ -37,6 +38,7 @@ import com.juren233.hle.providers.applemusic.xposed.ProviderLogger
 import com.juren233.hle.providers.applemusic.xposed.isAppleLyricsRequestPath
 import com.juren233.hle.providers.applemusic.xposed.internal.ThreadLocalStack
 import java.lang.reflect.Method
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 private const val APPLE_REQUEST_SHAPE_TRACE_LIMIT = 300
@@ -573,6 +575,9 @@ internal class AppleContentLocalizationHooks(
             "charts",
             "views",
             "recommendations",
+            "concerts",
+            "recent",
+            "music-summaries",
         )
         return pathSegments.firstOrNull(knownCategories::contains) ?: "other"
     }
@@ -593,7 +598,7 @@ internal class AppleContentLocalizationHooks(
 
         val segments = uri.pathSegments.toMutableList()
         val pathStorefront = storefrontFromContentPath(segments)
-        val isPersonalizedContent = segments.take(3) == listOf("v1", "me", "recommendations")
+        val isPersonalizedContent = isPersonalizedContentLocalizationPath(segments)
         val isLyricsRequest = isAppleLyricsRequestPath(segments)
         if (pathStorefront == null && !isPersonalizedContent) return null
         if (isLyricsRequest) return null
@@ -833,10 +838,13 @@ internal class AppleContentLocalizationHooks(
 }
 
 /**
- * 目录直连执行器（6.5.3 v8.D/A5.l/Ic.n 请求方法）参数级本地化改写：
+ * 目录直连执行器（<=1626 v8.D/x9.D、1629 nmc/qvc/plc/wvc、1631 snc/exc/ue6/kxc 请求方法）参数级本地化改写：
  * storefront 恒为参数 index 3（"/v1/catalog/{arg3}/"、"/v1/editorial/{arg3}/" 路径段，
- * 各方法字节码逐一验证）；查询表索引随方法形状不同（d/e 在 5，b/c 在 4——v8.D.b 的
- * arg4 是 query、arg5 是 headers），由安装器从 Method 签名取「第一个 Map 参数」得出。
+ * 各方法字节码逐一验证）；查询表索引随方法形状不同：
+ * - 单 Map 参数在 5（snc#c/exc#i/ue6#d/ue6#e）或 4（exc#h/kxc#a）；
+ * - <=1626 批量加载（v8.D#b/x9.D#b）签名为 `(LinkedHashMap query, LinkedHashMap headers)`，arg4 为 query；
+ * - >=1629 批量加载（nmc#d/snc#d）签名为 `(Map idsMap, LinkedHashMap queryParams)`，arg4 是
+ *   `Map<String, Iterable<String>>`（非查询表），真正的 queryParams 是 arg5（LinkedHashMap）。
  * 识别模块请求的唯一切入点是查询表里的 hle_catalog_request token；无论能否解析出目标
  * storefront，该 token 都必须从出网请求中移除。原生请求无 token：配置了内容地区时按
  * 配置值改写 storefront（替代 6.5.3 上已失联的 HTTP 层 URL 改写），未配置则不动。
@@ -850,9 +858,25 @@ internal object AppleCatalogExecutorArgs {
         val args: Array<Any?>,
     )
 
-    /** 查询表参数位：Method 签名里第一个 Map 类型参数（d/e=arg5，b/c=arg4）。 */
-    fun queryArgIndex(method: Method): Int =
-        method.parameterTypes.indexOfFirst { Map::class.java.isAssignableFrom(it) }
+    /** 查询表参数位：兼容单 Map、<=1626 (LinkedHashMap, LinkedHashMap) 与 >=1629 (Map, LinkedHashMap)。 */
+    fun queryArgIndex(method: Method): Int {
+        val mapParams = method.parameterTypes.withIndex()
+            .filter { (_, type) -> Map::class.java.isAssignableFrom(type) }
+        return when {
+            mapParams.isEmpty() -> -1
+            mapParams.size == 1 -> mapParams.first().index
+            else -> {
+                val first = mapParams.first()
+                if (first.value == java.util.Map::class.java) {
+                    mapParams.drop(1).firstOrNull { (_, type) ->
+                        type == LinkedHashMap::class.java
+                    }?.index ?: first.index
+                } else {
+                    first.index
+                }
+            }
+        }
+    }
 
     fun rewrite(
         args: List<Any?>,

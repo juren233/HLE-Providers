@@ -17,6 +17,7 @@ import com.juren233.hle.providers.applemusic.xposed.internal.WeakIdentityMap
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.WeakHashMap
@@ -462,9 +463,11 @@ internal class AppleListenNowHooks(
             val resolvedOnModelBound = runtime.hookResolver.resolveMethod(
                 AppleMusicHookPoint.LISTEN_NOW_BOUND_LISTENER
             )
-            val modelClass = runtime.hookResolver.resolveClass(
+            val resolvedModel = runtime.hookResolver.resolveClass(
                 AppleMusicHookPoint.LISTEN_NOW_MODEL
-            ).clazz
+            )
+            val modelClass = resolvedModel.clazz
+            val modelTextSpecs = buildListenNowTextFieldSpecs(resolvedModel)
             val mediaEntityClass = runtime.hookResolver.resolveClass(
                 AppleMusicHookPoint.LISTEN_NOW_MEDIA_ENTITY
             ).clazz
@@ -489,11 +492,28 @@ internal class AppleListenNowHooks(
                 )
                 val mediaId = host.mediaApiEntityCatalogId(entity)
                     ?: buildState?.catalogId
-                    ?: return@installHook
+                if (mediaId == null) {
+                    applyListenNowModelTextTransformFallback(
+                        model = model,
+                        binding = binding,
+                        fieldSpecs = modelTextSpecs,
+                        skipTitleAndSubtitle = false,
+                    )
+                    return@installHook
+                }
                 host.captureDataBinding(binding)
                 host.registerDataBinding(mediaId, binding)
                 registerInAppListenNowDataBinding(mediaId, binding)
-                val alias = host.effectiveAlias(mediaId) ?: return@installHook
+                val alias = host.effectiveAlias(mediaId)
+                if (alias == null) {
+                    applyListenNowModelTextTransformFallback(
+                        model = model,
+                        binding = binding,
+                        fieldSpecs = modelTextSpecs,
+                        skipTitleAndSubtitle = false,
+                    )
+                    return@installHook
+                }
                 val appliedAlias = AppliedMetadataAlias(mediaId, alias)
                 if (
                     buildState?.catalogId == mediaId &&
@@ -536,7 +556,269 @@ internal class AppleListenNowHooks(
         }.onFailure {
             ProviderLogger.error("Apple Music 主页 Listen Now 文字绑定 Hook 安装失败", it)
         }
+        installExtraListenNowBindingHooks(mediaEntityClassOrNull = runCatching {
+            runtime.hookResolver.resolveClass(AppleMusicHookPoint.LISTEN_NOW_MEDIA_ENTITY).clazz
+        }.getOrNull())
+        installListenNowSectionHeaderHooks()
     }
+
+    private fun installExtraListenNowBindingHooks(mediaEntityClassOrNull: Class<*>?) {
+        runCatching {
+            val resolver = runtime.hookResolver
+            val exactListeners = AppleMusicHookProfiles.exactTargets(
+                resolver.version,
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS,
+            )
+            val exactModels = AppleMusicHookProfiles.exactTargets(
+                resolver.version,
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS,
+            )
+            // 仅在存在精确档案目标时安装，避免未建档的未来高版本（resolver.profile == null）借用混淆名。
+            if (exactListeners.isEmpty() || exactModels.isEmpty()) return
+            val mediaEntityClass = mediaEntityClassOrNull ?: resolver.resolveClass(
+                AppleMusicHookPoint.LISTEN_NOW_MEDIA_ENTITY
+            ).clazz
+            val resolvedListeners = resolver.resolveClasses(
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS
+            ).filterNot { it.compatibilityFallback }
+            val resolvedModels = resolver.resolveClasses(
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS
+            ).filterNot { it.compatibilityFallback }
+            if (resolvedListeners.isEmpty() || resolvedModels.isEmpty()) return
+
+            val modelSpecsByClass = resolvedModels.associate { resolved ->
+                resolved.clazz to buildListenNowTextFieldSpecs(resolved)
+            }
+            val listenersByClassName = resolvedListeners.associateBy { it.target.className }
+            var installedCount = 0
+            exactListeners.forEach { target ->
+                val resolvedListener = listenersByClassName[target.className] ?: return@forEach
+                val onModelBoundMethod = findUniqueProfiledMethod(resolvedListener.clazz, target)
+                    ?: return@forEach
+                val mediaEntityField = generateSequence(resolvedListener.clazz) { it.superclass }
+                    .flatMap { it.declaredFields.asSequence() }
+                    .firstOrNull { field -> mediaEntityClass.isAssignableFrom(field.type) }
+                    ?.apply { isAccessible = true }
+                    ?: return@forEach
+                runtime.hookRegistrar.installHook(
+                    onModelBoundMethod,
+                    before = { chain ->
+                        listenNowDataBindingArgument(chain.args.getOrNull(1))?.let { binding ->
+                            beginInAppListenNowDataBindingBind(binding)
+                        }
+                    },
+                    after = { chain, _ ->
+                        val model = chain.args.firstOrNull() ?: return@installHook
+                        val modelEntry = modelSpecsByClass.entries.firstOrNull { (clazz, _) ->
+                            clazz.isInstance(model)
+                        } ?: return@installHook
+                        val listener = chain.thisObject ?: return@installHook
+                        val entity = runCatching { mediaEntityField.get(listener) }.getOrNull()
+                            ?: return@installHook
+                        val binding = listenNowDataBindingArgument(chain.args.getOrNull(1))
+                            ?: return@installHook
+
+                        var scheduledCatalogAlias = false
+                        if (inAppLibraryEntityKindForProfileClasses(entity, libraryEntityRuntimeClasses) != null) {
+                            primeInAppListenNowMetadata(entity)
+                            val mediaId = host.mediaApiEntityCatalogId(entity)
+                            if (mediaId != null) {
+                                host.captureDataBinding(binding)
+                                host.registerDataBinding(mediaId, binding)
+                                registerInAppListenNowDataBinding(mediaId, binding)
+                                val alias = host.effectiveAlias(mediaId)
+                                if (alias != null) {
+                                    scheduledCatalogAlias = true
+                                    refreshDataBindings(mediaId, alias)
+                                }
+                            }
+                        }
+
+                        val simplifiedCount = applyListenNowModelTextTransformFallback(
+                            model = model,
+                            binding = binding,
+                            fieldSpecs = modelEntry.value,
+                            skipTitleAndSubtitle = scheduledCatalogAlias,
+                        )
+
+                        if (AppleProviderEnvironment.diagnosticsEnabled && metadataDiagnosticGate.shouldLog(
+                                key = "listen_now_extra_bound/${model.javaClass.name}",
+                                signature = "$scheduledCatalogAlias/$simplifiedCount",
+                                nowMs = SystemClock.uptimeMillis(),
+                            )
+                        ) {
+                            host.logMetadataIdentity(
+                                event = "listen_now_extra_bound",
+                                details = "listener=${resolvedListener.clazz.name}, " +
+                                    "model=${model.javaClass.name}, " +
+                                    "scheduledCatalogAlias=$scheduledCatalogAlias, " +
+                                    "simplifiedFields=$simplifiedCount",
+                            )
+                        }
+                    },
+                )
+                installedCount += 1
+            }
+            ProviderLogger.info(
+                "Apple Music 主页 Listen Now 扩展卡片 Hook 已安装: " +
+                    "listeners=$installedCount/${exactListeners.size}, models=${modelSpecsByClass.size}"
+            )
+        }.onFailure {
+            ProviderLogger.error("Apple Music 主页 Listen Now 扩展卡片 Hook 安装失败", it)
+        }
+    }
+
+    private fun installListenNowSectionHeaderHooks() {
+        runCatching {
+            val resolver = runtime.hookResolver
+            val exactTargets = AppleMusicHookProfiles.exactTargets(
+                resolver.version,
+                AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL,
+            )
+            // 仅在存在精确档案目标时安装，避免未建档的未来高版本借用混淆类名与单字母字段名。
+            if (exactTargets.isEmpty()) return
+            val resolvedClasses = resolver.resolveClasses(
+                AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL
+            ).filterNot { it.compatibilityFallback }
+            if (resolvedClasses.isEmpty()) return
+            val classesByName = resolvedClasses.associateBy { it.target.className }
+            var installedCount = 0
+            exactTargets.forEach { target ->
+                val resolvedClass = classesByName[target.className] ?: return@forEach
+                val method = findUniqueProfiledMethod(resolvedClass.clazz, target) ?: return@forEach
+                val titleField = target.runtimeMemberNameOrNull(
+                    AppleMusicRuntimeMember.LISTEN_NOW_HEADER_TITLE_FIELD
+                )?.let { findHierarchyFieldByName(resolvedClass.clazz, it) }
+                val subtitleField = target.runtimeMemberNameOrNull(
+                    AppleMusicRuntimeMember.LISTEN_NOW_HEADER_SUBTITLE_FIELD
+                )?.let { findHierarchyFieldByName(resolvedClass.clazz, it) }
+                if (titleField == null && subtitleField == null) return@forEach
+                val isDiffBind = target.parameterCount == 2
+                val bindingArgIndex = if (isDiffBind) 1 else 0
+                runtime.hookRegistrar.installHook(
+                    method,
+                    after = { chain, _ ->
+                        if (!AppleLyricTextTransform.isTransformEnabled()) return@installHook
+                        val model = chain.thisObject
+                            ?.takeIf(resolvedClass.clazz::isInstance)
+                            ?: return@installHook
+                        // Diff-bind H(prevModel, binding) 在 prevModel 非同类时会直接转调 I(binding)
+                        if (isDiffBind && chain.args.getOrNull(0)?.let(resolvedClass.clazz::isInstance) != true) {
+                            return@installHook
+                        }
+                        val binding = listenNowDataBindingArgument(chain.args.getOrNull(bindingArgIndex))
+                            ?: return@installHook
+                        val transformedTitle = titleField?.let { field ->
+                            val rawTitle = runCatching { field.get(model) as? CharSequence }.getOrNull()
+                            transformListenNowSectionHeaderTitle(rawTitle, AppleLyricTextTransform::transform)
+                        }
+                        val transformedSubtitle = subtitleField?.let { field ->
+                            val rawSubtitle = runCatching { field.get(model) as? String }.getOrNull()
+                            transformListenNowSectionHeaderSubtitle(rawSubtitle, AppleLyricTextTransform::transform)
+                        }
+                        if (transformedTitle == null && transformedSubtitle == null) return@installHook
+                        // kd5（DataBindingEpoxyModel）在调用 H/I 后会紧接着执行 binding.n()（executePendingBindings），
+                        // 此处只需写入 DataBinding 变量即可，无需重复执行 executePendingDataBindings。
+                        var appliedAny = false
+                        if (transformedTitle != null && host.applyTextVariable(binding, "title", transformedTitle)) {
+                            appliedAny = true
+                        }
+                        if (transformedSubtitle != null && host.applyTextVariable(binding, "subtitle", transformedSubtitle)) {
+                            appliedAny = true
+                        }
+                        if (AppleProviderEnvironment.diagnosticsEnabled && metadataDiagnosticGate.shouldLog(
+                                key = "listen_now_section_header/${method.name}",
+                                signature = "${transformedTitle != null}/${transformedSubtitle != null}/$appliedAny",
+                                nowMs = SystemClock.uptimeMillis(),
+                            )
+                        ) {
+                            host.logMetadataIdentity(
+                                event = "listen_now_section_header_transformed",
+                                details = "model=${resolvedClass.clazz.name}#${method.name}, " +
+                                    "titleUpdated=${transformedTitle != null}, " +
+                                    "subtitleUpdated=${transformedSubtitle != null}, applied=$appliedAny",
+                            )
+                        }
+                    },
+                )
+                installedCount += 1
+            }
+            ProviderLogger.info(
+                "Apple Music 主页 Listen Now 分区标题头 Hook 已安装: " +
+                    "methods=$installedCount/${exactTargets.size}"
+            )
+        }.onFailure {
+            ProviderLogger.error("Apple Music 主页 Listen Now 分区标题头 Hook 安装失败", it)
+        }
+    }
+
+    private fun buildListenNowTextFieldSpecs(
+        resolved: ResolvedAppleMusicHookClass,
+    ): List<ExtraListenNowTextFieldSpec> {
+        val modelMemberToBrName = listOf(
+            AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "title",
+            AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "subtitle",
+            AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE2_FIELD to "subtitle2",
+            AppleMusicRuntimeMember.LISTEN_NOW_MODEL_EXPLANATION_FIELD to "explanation",
+            AppleMusicRuntimeMember.LISTEN_NOW_MODEL_NOTES_FIELD to "notes",
+            AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "description",
+        )
+        return modelMemberToBrName.mapNotNull { (member, brName) ->
+            val fieldName = resolved.target.runtimeMemberNameOrNull(member) ?: return@mapNotNull null
+            val field = findHierarchyFieldByName(resolved.clazz, fieldName) ?: return@mapNotNull null
+            ExtraListenNowTextFieldSpec(brVariableName = brName, field = field)
+        }
+    }
+
+    private fun applyListenNowModelTextTransformFallback(
+        model: Any,
+        binding: Any,
+        fieldSpecs: List<ExtraListenNowTextFieldSpec>,
+        skipTitleAndSubtitle: Boolean,
+    ): Int {
+        if (fieldSpecs.isEmpty() || !AppleLyricTextTransform.isTransformEnabled()) return 0
+        val updates = collectListenNowModelTextTransforms(
+            model = model,
+            fieldSpecs = fieldSpecs,
+            skipTitleAndSubtitle = skipTitleAndSubtitle,
+            transform = AppleLyricTextTransform::transform,
+        )
+        if (updates.isEmpty()) return 0
+        var appliedCount = 0
+        updates.forEach { (brName, transformed) ->
+            if (host.applyTextVariable(binding, brName, transformed)) {
+                appliedCount += 1
+            }
+        }
+        if (appliedCount > 0) {
+            host.executePendingDataBindings(binding)
+        }
+        return appliedCount
+    }
+
+    private fun findHierarchyFieldByName(clazz: Class<*>, fieldName: String): Field? =
+        AppleReflection.hierarchyFields(clazz)
+            .firstOrNull { it.name == fieldName }
+            ?.apply { isAccessible = true }
+
+    private fun findUniqueProfiledMethod(
+        clazz: Class<*>,
+        target: AppleMusicHookTarget,
+    ): Method? = clazz.declaredMethods
+        .asSequence()
+        .filter { method -> target.includeSynthetic || (!method.isSynthetic && !method.isBridge) }
+        .filter { method -> target.methodName == null || method.name == target.methodName }
+        .filter { method -> target.parameterCount == null || method.parameterCount == target.parameterCount }
+        .filter { method ->
+            val expected = target.parameterTypeNames
+            expected == null || expected.indices.all { index ->
+                expected[index] == null || expected[index] == method.parameterTypes[index].name
+            }
+        }
+        .filter { method -> target.returnTypeName == null || method.returnType.name == target.returnTypeName }
+        .filter { method -> target.isStatic == null || Modifier.isStatic(method.modifiers) == target.isStatic }
+        .singleOrNull()
+        ?.apply { isAccessible = true }
 
     private fun listenNowDataBindingArgument(argument: Any?): Any? =
         argument

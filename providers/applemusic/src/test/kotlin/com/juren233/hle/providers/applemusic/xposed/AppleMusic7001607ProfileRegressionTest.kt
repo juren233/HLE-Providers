@@ -27,8 +27,13 @@ class AppleMusic7001607ProfileRegressionTest {
             val old = AppleMusicHookProfiles.exactTargets(previous, point)
             val current = targets(point)
             assertEquals("Lost targets: $point", old.size, current.size)
-            if (point !in setOf(AppleMusicHookPoint.SETTINGS_DATA_CATEGORY_BUILD,
-                    AppleMusicHookPoint.SETTINGS_CELLULAR_SIM_CHECK) &&
+            if (point !in setOf(
+                    AppleMusicHookPoint.SETTINGS_DATA_CATEGORY_BUILD,
+                    AppleMusicHookPoint.SETTINGS_CELLULAR_SIM_CHECK,
+                    AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS,
+                    AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS,
+                    AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL,
+                ) &&
                 !point.name.startsWith("LYRICS_SHARE_") // 1614-only lyric image export
             ) {
                 assertTrue("Missing 1607 group: $point", current.isNotEmpty())

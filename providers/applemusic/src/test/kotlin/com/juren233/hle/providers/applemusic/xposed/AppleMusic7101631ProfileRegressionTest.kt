@@ -67,6 +67,39 @@ class AppleMusic7101631ProfileRegressionTest {
         assertEquals(15, AppleMusicHookProfiles.exactTargets(version, AppleMusicHookPoint.BROWSE_COMPOSE_ITEM).size)
         assertEquals("no3", AppleMusicHookProfiles.exactTargets(version, AppleMusicHookPoint.ALBUM_COMPOSE_ROW).single().className)
         assertEquals("vpm", AppleMusicHookProfiles.exactTargets(version, AppleMusicHookPoint.LYRICS_SHARE_RENDERED_IMAGE).single().className)
+        val listenNowModel = AppleMusicHookProfiles.exactTargets(version, AppleMusicHookPoint.LISTEN_NOW_MODEL).single()
+        assertEquals("xvk", listenNowModel.className)
+        assertEquals("R", listenNowModel.runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD))
+        assertEquals("S", listenNowModel.runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD))
+
+        assertEquals(
+            listOf(
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$y",
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$c0",
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$m",
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$n0",
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$x0",
+            ),
+            AppleMusicHookProfiles.exactTargets(
+                version,
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS,
+            ).map(AppleMusicHookTarget::className),
+        )
+        assertEquals(
+            listOf("kgg", "lgg", "wvk", "zvk", "eqk"),
+            AppleMusicHookProfiles.exactTargets(
+                version,
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS,
+            ).map(AppleMusicHookTarget::className),
+        )
+        val headers = AppleMusicHookProfiles.exactTargets(
+            version,
+            AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL,
+        )
+        assertEquals(listOf("jne", "jne"), headers.map(AppleMusicHookTarget::className))
+        assertEquals(listOf("I", "H"), headers.map(AppleMusicHookTarget::methodName))
+        assertEquals("l", headers[0].runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_HEADER_TITLE_FIELD))
+        assertEquals("x", headers[0].runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_HEADER_SUBTITLE_FIELD))
     }
 
     @Test
@@ -76,6 +109,30 @@ class AppleMusic7101631ProfileRegressionTest {
         assertEquals("ake", AppleMusicHookProfiles.candidates(previous, point).first().className)
         assertTrue(
             AppleMusicHookProfiles.candidates(previous, point).none { it.className == "zke" },
+        )
+        assertTrue(
+            AppleMusicHookProfiles.exactTargets(
+                previous,
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS,
+            ).isEmpty(),
+        )
+        assertTrue(
+            AppleMusicHookProfiles.exactTargets(
+                previous,
+                AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS,
+            ).isEmpty(),
+        )
+        assertTrue(
+            AppleMusicHookProfiles.exactTargets(
+                previous,
+                AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL,
+            ).isEmpty(),
+        )
+        assertTrue(
+            AppleMusicHookProfiles.exactTargets(
+                previous,
+                AppleMusicHookPoint.LISTEN_NOW_MODEL,
+            ).single().runtimeMemberNames.isEmpty(),
         )
     }
 

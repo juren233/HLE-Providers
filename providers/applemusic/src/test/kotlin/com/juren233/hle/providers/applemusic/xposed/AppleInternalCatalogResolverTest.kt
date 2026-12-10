@@ -934,11 +934,45 @@ class AppleInternalCatalogResolverTest {
             )
         )
         assertEquals(
+            "jp",
+            storefrontFromContentPath(
+                listOf("v1", "concerts", "jp", "events")
+            )
+        )
+        assertEquals(
             null,
             storefrontFromContentPath(
                 listOf("v1", "me", "recommendations")
             )
         )
+    }
+
+    @Test
+    fun `matches personalized content localization paths and excludes account or unrelated paths`() {
+        // 正例：无 2 位 storefront 路径段的只读个性化/推荐内容接口
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recommendations")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recommendations", "modules")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recommendations", "6-123")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recommendations", "suggested")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recent", "played")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recent", "played", "tracks")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recent", "radio-stations")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "music-summaries")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "music-summaries", "search")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "me", "music-summaries", "2026")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "recommendations", "rec-123")))
+        assertTrue(isPersonalizedContentLocalizationPath(listOf("v1", "recommendations", "rec-123", "items")))
+
+        // 反例：严格禁止误匹配的路径
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "me", "storefront")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "play", "assets")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "me", "stations", "next-tracks", "ra.1")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "catalog", "us", "songs", "123", "syllable-lyrics")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "me", "library", "import", "jobs", "1")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "me", "social", "profiles")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "recommendations", "us")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v1", "me", "recent")))
+        assertFalse(isPersonalizedContentLocalizationPath(listOf("v2", "me", "recommendations")))
     }
 
     @Test

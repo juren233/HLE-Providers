@@ -10,6 +10,8 @@ import android.os.SystemClock
 import android.graphics.Bitmap
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.text.SpannableString
+import android.text.Spanned
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
@@ -120,6 +122,12 @@ internal interface AppleListenNowHost {
     fun invalidateDataBinding(binding: Any)
 
     fun executePendingDataBindings(binding: Any)
+
+    fun applyTextVariable(
+        binding: Any,
+        variableName: String,
+        value: CharSequence,
+    ): Boolean
 }
 
 internal fun shouldRefreshListenNowDataBindingAlias(
@@ -192,6 +200,126 @@ internal fun shouldSkipInAppListenNowArtworkLookup(
     return normalizedCurrent.isNotEmpty() && normalizedCurrent == normalizedSeeded
 }
 
+internal data class ExtraListenNowTextFieldSpec(
+    val brVariableName: String,
+    val field: Field,
+)
+
+internal data class PreservedSpanSpec(
+    val span: Any,
+    val start: Int,
+    val end: Int,
+    val flags: Int,
+)
+
+internal data class TransformedSpannedText(
+    val text: String,
+    val spans: List<PreservedSpanSpec>,
+)
+
+internal fun adjustPreservedSpanRange(
+    spec: PreservedSpanSpec,
+    originalLength: Int,
+    transformedLength: Int,
+): PreservedSpanSpec? {
+    if (originalLength <= 0 || transformedLength <= 0) return null
+    val clampedOriginalStart = spec.start.coerceIn(0, originalLength)
+    val clampedOriginalEnd = spec.end.coerceIn(clampedOriginalStart, originalLength)
+    if (transformedLength == originalLength) {
+        return spec.copy(start = clampedOriginalStart, end = clampedOriginalEnd)
+    }
+    val newStart: Int
+    val newEnd: Int
+    if (clampedOriginalEnd == originalLength) {
+        // 保留末尾指示图标（如 bsg$a.j 在末尾附加的箭头 ImageSpan）相对文本末端的附着区间。
+        val tailLength = clampedOriginalEnd - clampedOriginalStart
+        newEnd = transformedLength
+        newStart = (newEnd - tailLength).coerceIn(0, newEnd)
+    } else {
+        newStart = clampedOriginalStart.coerceIn(0, transformedLength)
+        newEnd = clampedOriginalEnd.coerceIn(newStart, transformedLength)
+    }
+    if (clampedOriginalStart < clampedOriginalEnd && newStart >= newEnd) return null
+    return spec.copy(start = newStart, end = newEnd)
+}
+
+internal fun buildTransformedSpannedText(
+    originalText: String,
+    spans: List<PreservedSpanSpec>,
+    transform: (String) -> String?,
+): TransformedSpannedText? {
+    if (originalText.isEmpty()) return null
+    val transformed = transform(originalText) ?: return null
+    if (transformed == originalText || transformed.isEmpty()) return null
+    val adjustedSpans = spans.mapNotNull { spec ->
+        adjustPreservedSpanRange(
+            spec = spec,
+            originalLength = originalText.length,
+            transformedLength = transformed.length,
+        )
+    }
+    return TransformedSpannedText(text = transformed, spans = adjustedSpans)
+}
+
+internal fun transformListenNowSectionHeaderTitle(
+    title: CharSequence?,
+    transform: (String) -> String?,
+): CharSequence? {
+    title ?: return null
+    val originalText = title.toString()
+    if (title !is Spanned) {
+        val transformed = transform(originalText) ?: return null
+        return transformed.takeIf { it != originalText && it.isNotEmpty() }
+    }
+    val rawSpans = title.getSpans(0, originalText.length, Any::class.java)
+        .map { span ->
+            PreservedSpanSpec(
+                span = span,
+                start = title.getSpanStart(span),
+                end = title.getSpanEnd(span),
+                flags = title.getSpanFlags(span),
+            )
+        }
+    val result = buildTransformedSpannedText(originalText, rawSpans, transform) ?: return null
+    return SpannableString(result.text).apply {
+        result.spans.forEach { spec ->
+            setSpan(spec.span, spec.start, spec.end, spec.flags)
+        }
+    }
+}
+
+internal fun transformListenNowSectionHeaderSubtitle(
+    subtitle: String?,
+    transform: (String) -> String?,
+): String? {
+    val original = subtitle?.takeIf(String::isNotEmpty) ?: return null
+    val transformed = transform(original) ?: return null
+    return transformed.takeIf { it != original && it.isNotEmpty() }
+}
+
+internal fun collectListenNowModelTextTransforms(
+    model: Any,
+    fieldSpecs: List<ExtraListenNowTextFieldSpec>,
+    skipTitleAndSubtitle: Boolean,
+    transform: (String) -> String?,
+): List<Pair<String, String>> {
+    if (fieldSpecs.isEmpty()) return emptyList()
+    val updates = mutableListOf<Pair<String, String>>()
+    for (spec in fieldSpecs) {
+        if (skipTitleAndSubtitle && (spec.brVariableName == "title" || spec.brVariableName == "subtitle")) {
+            continue
+        }
+        val original = runCatching { spec.field.get(model) as? String }.getOrNull()
+            ?.takeIf(String::isNotEmpty)
+            ?: continue
+        val transformed = transform(original) ?: continue
+        if (transformed != original && transformed.isNotEmpty()) {
+            updates += spec.brVariableName to transformed
+        }
+    }
+    return updates
+}
+
 /**
  * Listen Now Hook 的默认宿主实现：orchestrator 依赖以 supplier 显式注入，保持原匿名实现
  * "调用期解析"的语义；traceSequence 为根单例构造期值可直捕。
@@ -234,6 +362,7 @@ internal class DefaultAppleListenNowHost(
     ) -> DataBindingVariableApplyResult,
     private val invalidateDataBindingFn: (Any) -> Unit,
     private val executePendingDataBindingsFn: (Any) -> Unit,
+    private val applyTextVariableFn: (Any, String, CharSequence) -> Boolean,
     private val traceSequence: AtomicLong,
 ) : AppleListenNowHost {
     override fun mediaApiEntityAttributes(entity: Any): Any? =
@@ -375,5 +504,11 @@ internal class DefaultAppleListenNowHost(
     override fun executePendingDataBindings(binding: Any) {
         executePendingDataBindingsFn(binding)
     }
+
+    override fun applyTextVariable(
+        binding: Any,
+        variableName: String,
+        value: CharSequence,
+    ): Boolean = applyTextVariableFn(binding, variableName, value)
 }
 

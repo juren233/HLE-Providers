@@ -164,6 +164,9 @@ internal enum class AppleMusicHookPoint {
     LISTEN_NOW_CUSTOM_IMAGE_VIEW,
     LISTEN_NOW_MEDIA_ENTITY,
     LISTEN_NOW_COLLECTION_ITEM_VIEW,
+    LISTEN_NOW_EXTRA_BOUND_LISTENERS,
+    LISTEN_NOW_EXTRA_MODELS,
+    LISTEN_NOW_SECTION_HEADER_MODEL,
     LYRICS_SHARE_DESTINATION_LIST,
     LYRICS_SHARE_DESTINATION_ICON,
     LYRICS_SHARE_DESTINATION_CLICK,
@@ -465,6 +468,14 @@ internal enum class AppleMusicRuntimeMember {
     LYRICS_SHARE_RESULT_VALUE_METHOD,
     LYRICS_SHARE_FILE_PROVIDER_URI_METHOD,
     LYRICS_SHARE_WORDMARK_DRAWABLE,
+    LISTEN_NOW_MODEL_TITLE_FIELD,
+    LISTEN_NOW_MODEL_SUBTITLE_FIELD,
+    LISTEN_NOW_MODEL_SUBTITLE2_FIELD,
+    LISTEN_NOW_MODEL_EXPLANATION_FIELD,
+    LISTEN_NOW_MODEL_NOTES_FIELD,
+    LISTEN_NOW_MODEL_DESCRIPTION_FIELD,
+    LISTEN_NOW_HEADER_TITLE_FIELD,
+    LISTEN_NOW_HEADER_SUBTITLE_FIELD,
 }
 
 internal data class AppleMusicHookTarget(
@@ -3290,10 +3301,100 @@ internal object AppleMusicHookProfiles {
                 ),
             ),
             AppleMusicHookPoint.LISTEN_NOW_MODEL to listOf(
-                target(AppleMusicHookPoint.LISTEN_NOW_MODEL).copy(className = "xvk"),
+                target(AppleMusicHookPoint.LISTEN_NOW_MODEL).copy(
+                    className = "xvk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "R",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "S",
+                    ),
+                ),
             ),
             AppleMusicHookPoint.LISTEN_NOW_ARTWORK_RESOLVER to listOf(
                 target(AppleMusicHookPoint.LISTEN_NOW_ARTWORK_RESOLVER).copy(className = "gac"),
+            ),
+            // 1631 主页非 MusicCoverShelf 卡片监听器（PowerSwoosh kgg/lgg、CircleCover wvk、Concerts zvk、SuperHero eqk）
+            AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS to listOf(
+                "y",
+                "c0",
+                "m",
+                "n0",
+                "x0",
+            ).map { suffix ->
+                AppleMusicHookTarget(
+                    className = "com.apple.android.music.listennow.ListenNowEpoxyController\$$suffix",
+                    methodName = "onModelBound",
+                    parameterCount = 3,
+                    returnTypeName = "void",
+                    includeSynthetic = true,
+                )
+            },
+            AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS to listOf(
+                AppleMusicHookTarget(
+                    className = "kgg",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "T",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "U",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_EXPLANATION_FIELD to "H",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "V",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "lgg",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "P",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "Q",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_EXPLANATION_FIELD to "y",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "R",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "wvk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "P",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "Q",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE2_FIELD to "R",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "zvk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "P",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "Q",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "R",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "eqk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_NOTES_FIELD to "L",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL to listOf(
+                AppleMusicHookTarget(
+                    className = "jne",
+                    methodName = "I",
+                    parameterCount = 1,
+                    parameterTypeNames = listOf("androidx.databinding.ViewDataBinding"),
+                    returnTypeName = "void",
+                    isStatic = false,
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_HEADER_TITLE_FIELD to "l",
+                        AppleMusicRuntimeMember.LISTEN_NOW_HEADER_SUBTITLE_FIELD to "x",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "jne",
+                    methodName = "H",
+                    parameterCount = 2,
+                    parameterTypeNames = listOf("hf7", "androidx.databinding.ViewDataBinding"),
+                    returnTypeName = "void",
+                    isStatic = false,
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_HEADER_TITLE_FIELD to "l",
+                        AppleMusicRuntimeMember.LISTEN_NOW_HEADER_SUBTITLE_FIELD to "x",
+                    ),
+                ),
             ),
             AppleMusicHookPoint.LYRICS_SHARE_DESTINATION_LIST to listOf(
                 members(
@@ -6542,7 +6643,9 @@ internal class AppleMusicHookResolver(
             AppleMusicHookPoint.LISTEN_NOW_CUSTOM_IMAGE_VIEW,
             AppleMusicHookPoint.LISTEN_NOW_MEDIA_ENTITY,
             AppleMusicHookPoint.LISTEN_NOW_COLLECTION_ITEM_VIEW,
-            AppleMusicHookPoint.LISTEN_NOW_COLLECTION_ITEM_VIEW -> true
+            AppleMusicHookPoint.LISTEN_NOW_EXTRA_BOUND_LISTENERS,
+            AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS,
+            AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL -> true
         }
     }
 

@@ -222,6 +222,115 @@ class AppleListenNowHooksTest {
         )
     }
 
+    @Test
+    fun `preserves spans when transforming section header title and skips unchanged text`() {
+        val chevronSpan = Any()
+        val prefixSpan = Any()
+        val spans = listOf(
+            PreservedSpanSpec(span = prefixSpan, start = 0, end = 4, flags = 33),
+            PreservedSpanSpec(span = chevronSpan, start = 5, end = 6, flags = 18),
+        )
+
+        val changed = buildTransformedSpannedText(
+            originalText = "精選歌單\u00a0\u00a0",
+            spans = spans,
+        ) { text -> text.replace("精選歌單", "精选歌单") }
+        assertEquals("精选歌单\u00a0\u00a0", changed?.text)
+        assertEquals(
+            listOf(
+                PreservedSpanSpec(span = prefixSpan, start = 0, end = 4, flags = 33),
+                PreservedSpanSpec(span = chevronSpan, start = 5, end = 6, flags = 18),
+            ),
+            changed?.spans,
+        )
+
+        // 若转换导致总长度变化，尾部附着的箭头 ImageSpan 仍应贴合新文本末尾
+        val lengthChanged = buildTransformedSpannedText(
+            originalText = "精選\u00a0\u00a0",
+            spans = listOf(PreservedSpanSpec(span = chevronSpan, start = 3, end = 4, flags = 18)),
+        ) { "精选歌单\u00a0\u00a0" }
+        assertEquals("精选歌单\u00a0\u00a0", lengthChanged?.text)
+        assertEquals(
+            listOf(PreservedSpanSpec(span = chevronSpan, start = 5, end = 6, flags = 18)),
+            lengthChanged?.spans,
+        )
+
+        // 文本未变化时返回 null，避免无意义重绑
+        assertNull(
+            buildTransformedSpannedText(
+                originalText = "精选歌单\u00a0\u00a0",
+                spans = spans,
+            ) { it }
+        )
+        assertNull(transformListenNowSectionHeaderTitle(null) { "ignored" })
+        assertEquals("精选歌单", transformListenNowSectionHeaderTitle("精選歌單") { "精选歌单" })
+        assertNull(transformListenNowSectionHeaderTitle("精选歌单") { it })
+        assertEquals("为你推荐", transformListenNowSectionHeaderSubtitle("為你推薦") { "为你推荐" })
+        assertNull(transformListenNowSectionHeaderSubtitle("为你推荐") { it })
+        assertNull(transformListenNowSectionHeaderSubtitle("") { "x" })
+    }
+
+    private class DummyExtraModel(
+        @JvmField val title: String?,
+        @JvmField val subtitle: String?,
+        @JvmField val explanation: String?,
+        @JvmField val notes: String?,
+    )
+
+    @Test
+    fun `collectListenNowModelTextTransforms skips title and subtitle when alias scheduled and keeps extra fields`() {
+        val model = DummyExtraModel(
+            title = "繁體歌名",
+            subtitle = "繁體歌手",
+            explanation = "編輯精選推薦",
+            notes = "專屬筆記",
+        )
+        val specs = listOf(
+            ExtraListenNowTextFieldSpec("title", DummyExtraModel::class.java.getDeclaredField("title")),
+            ExtraListenNowTextFieldSpec("subtitle", DummyExtraModel::class.java.getDeclaredField("subtitle")),
+            ExtraListenNowTextFieldSpec("explanation", DummyExtraModel::class.java.getDeclaredField("explanation")),
+            ExtraListenNowTextFieldSpec("notes", DummyExtraModel::class.java.getDeclaredField("notes")),
+        )
+        val toSimple: (String) -> String = { text ->
+            text.replace("繁體", "繁体").replace("編輯精選推薦", "编辑精选推荐").replace("專屬筆記", "专属笔记")
+        }
+
+        val withAlias = collectListenNowModelTextTransforms(
+            model = model,
+            fieldSpecs = specs,
+            skipTitleAndSubtitle = true,
+            transform = toSimple,
+        )
+        assertEquals(
+            listOf("explanation" to "编辑精选推荐", "notes" to "专属笔记"),
+            withAlias,
+        )
+
+        val withoutAlias = collectListenNowModelTextTransforms(
+            model = model,
+            fieldSpecs = specs,
+            skipTitleAndSubtitle = false,
+            transform = toSimple,
+        )
+        assertEquals(
+            listOf(
+                "title" to "繁体歌名",
+                "subtitle" to "繁体歌手",
+                "explanation" to "编辑精选推荐",
+                "notes" to "专属笔记",
+            ),
+            withoutAlias,
+        )
+
+        val unchanged = collectListenNowModelTextTransforms(
+            model = DummyExtraModel("简体", "简体", "简体", null),
+            fieldSpecs = specs,
+            skipTitleAndSubtitle = false,
+            transform = { it },
+        )
+        assertEquals(emptyList<Pair<String, String>>(), unchanged)
+    }
+
     private fun listenNowAlias(): AppliedMetadataAlias = AppliedMetadataAlias(
         mediaId = "1519740112",
         alias = Alias(

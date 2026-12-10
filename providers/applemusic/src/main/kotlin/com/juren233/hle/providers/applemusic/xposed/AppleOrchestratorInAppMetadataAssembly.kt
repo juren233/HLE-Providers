@@ -356,6 +356,9 @@ internal class AppleOrchestratorInAppMetadataAssembly(
                 executePendingDataBindingsFn = { binding ->
                     dataBindingHooks.executePending(binding)
                 },
+                applyTextVariableFn = { binding, variableName, value ->
+                    dataBindingHooks.applyVariableByName(binding, variableName, value)
+                },
                 traceSequence = metadataTraceSequence,
             ),
         )
