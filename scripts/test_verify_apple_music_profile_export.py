@@ -4,10 +4,14 @@ Copyright 2026 juren233. Licensed under the Apache License, Version 2.0.
 import copy
 import json
 import os
+from pathlib import Path
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
-from verify_apple_music_profiles import ApkDexContext, DexClass, DexMethod, DexParser
-from verify_apple_music_profile_export import matching_methods, verify_profile
+from verify_apple_music_profiles import ApkDexContext, DexClass, DexField, DexMethod, DexParser
+from verify_apple_music_profile_export import matching_methods, verify_profile, verify_required_fields
 
 
 class SignatureTest(unittest.TestCase):
@@ -49,6 +53,88 @@ class SignatureTest(unittest.TestCase):
         bridge = dict(className='Example', methodName='f', parameterTypeNames=['java.lang.Object'])
         self.assertEqual([], matching_methods(Context(), bridge))
         self.assertEqual(1, len(matching_methods(Context(), dict(bridge, includeSynthetic=True))))
+
+
+class RequiredFieldsContractTest(unittest.TestCase):
+    @staticmethod
+    def _context(classes):
+        class Context:
+            def find_class(self, name):
+                return classes.get(name)
+        return Context()
+
+    def test_required_fields_pass_for_inherited_assignable_and_static_matches(self):
+        base_callback = DexClass('Lcom/example/BaseCallback;', 'Ljava/lang/Object;', ['Lcom/example/Marker;'], 1)
+        sub_callback = DexClass('Lcom/example/SubCallback;', 'Lcom/example/BaseCallback;', [], 1)
+        super_owner = DexClass(
+            'Lcom/example/BaseModel;',
+            'Ljava/lang/Object;',
+            [],
+            1,
+            fields=[DexField('cb', 'Lcom/example/SubCallback;', 1)],
+        )
+        owner = DexClass(
+            'Lcom/example/Model;',
+            'Lcom/example/BaseModel;',
+            [],
+            1,
+            fields=[DexField('INSTANCE', 'Lcom/example/Model;', 0x8)],
+        )
+        ctx = self._context({
+            'com.example.BaseCallback': base_callback,
+            'com.example.SubCallback': sub_callback,
+            'com.example.BaseModel': super_owner,
+            'com.example.Model': owner,
+        })
+        points = {
+            'LISTEN_NOW_MODEL': [{
+                'className': 'com.example.Model',
+                'requiredFields': [
+                    {'typeName': 'com.example.BaseCallback', 'includeStatic': False},
+                    {'typeName': 'com.example.Marker', 'includeStatic': False, 'fieldName': 'cb'},
+                    {'typeName': 'com.example.Model', 'includeStatic': True, 'fieldName': 'INSTANCE'},
+                ],
+            }],
+        }
+        checks, errors = verify_required_fields(ctx, points)
+        self.assertEqual(3, checks)
+        self.assertEqual([], errors)
+
+    def test_required_fields_reject_missing_type_mismatch_static_and_name_mismatch(self):
+        owner = DexClass(
+            'Lxvk;',
+            'Ljava/lang/Object;',
+            [],
+            1,
+            fields=[
+                DexField('l', 'Lcom/apple/android/music/listennow/ListenNowEpoxyController$r0;', 1),
+                DexField('s', 'Lcom/example/StaticOnly;', 0x8),
+            ],
+        )
+        r0 = DexClass('Lcom/apple/android/music/listennow/ListenNowEpoxyController$r0;', 'Ljava/lang/Object;', [], 1)
+        static_only = DexClass('Lcom/example/StaticOnly;', 'Ljava/lang/Object;', [], 1)
+        ctx = self._context({
+            'xvk': owner,
+            'com.apple.android.music.listennow.ListenNowEpoxyController$r0': r0,
+            'com.example.StaticOnly': static_only,
+        })
+
+        cases = [
+            ('missing_field', {'typeName': 'com.apple.android.music.listennow.ListenNowEpoxyController$R', 'includeStatic': False}),
+            ('type_mismatch', {'typeName': 'java.lang.String', 'includeStatic': False, 'fieldName': 'l'}),
+            ('static_rejected', {'typeName': 'com.example.StaticOnly', 'includeStatic': False}),
+            ('name_mismatch', {'typeName': 'com.apple.android.music.listennow.ListenNowEpoxyController$r0', 'includeStatic': False, 'fieldName': 'other'}),
+        ]
+        for label, req in cases:
+            with self.subTest(label=label):
+                checks, errors = verify_required_fields(ctx, {
+                    'LISTEN_NOW_MODEL': [{'className': 'xvk', 'requiredFields': [req]}],
+                })
+                self.assertEqual(1, checks)
+                self.assertEqual(1, len(errors))
+                self.assertIn('LISTEN_NOW_MODEL', errors[0])
+                self.assertIn('xvk', errors[0])
+                self.assertIn(req['typeName'], errors[0])
 
 
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_1629_APK') and os.getenv('HLE_APPLE_PROFILE_1629_EXPORT'),
@@ -97,6 +183,7 @@ class Actual1631ApkMutationTest(unittest.TestCase):
     def test_current_1631_profile(self):
         result = verify_profile(self.ctx, self.profile)
         self.assertEqual([], result['errors'])
+        self.assertGreater(result['contractChecks'], 0)
         self.assertGreater(result['semanticChecks'], 0)
 
     def test_1631_structural_guards_reject_legacy_members(self):
@@ -133,6 +220,40 @@ class Actual1631ApkMutationTest(unittest.TestCase):
         header = copy.deepcopy(self.profile)
         header['hookPoints']['LISTEN_NOW_SECTION_HEADER_MODEL'][0]['runtimeMemberNames']['LISTEN_NOW_HEADER_TITLE_FIELD'] = 'x'
         self.assertTrue(any('jne.x' in e for e in verify_profile(self.ctx, header)['errors']))
+
+    def test_1631_stale_listen_now_contract_is_rejected_and_exits_nonzero(self):
+        stale = copy.deepcopy(self.profile)
+        req_fields = stale['hookPoints']['LISTEN_NOW_MODEL'][0]['requiredFields']
+        self.assertTrue(any(
+            f['typeName'] == 'com.apple.android.music.listennow.ListenNowEpoxyController$r0'
+            for f in req_fields
+        ))
+        req_fields[0]['typeName'] = 'com.apple.android.music.listennow.ListenNowEpoxyController$R'
+        errors = verify_profile(self.ctx, stale)['errors']
+        self.assertTrue(any('ListenNowEpoxyController$R' in e for e in errors), errors)
+
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as tmp:
+            json.dump(stale, tmp)
+            tmp_path = tmp.name
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name('verify_apple_music_profile_export.py')),
+                    '--apk',
+                    os.environ['HLE_APPLE_MUSIC_1631_APK'],
+                    '--profiles-json',
+                    tmp_path,
+                    '--profile-id',
+                    'am-7.1.0-beta-1631',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(0, proc.returncode)
+            self.assertIn('ListenNowEpoxyController$R', proc.stdout + proc.stderr)
+        finally:
+            os.unlink(tmp_path)
 
 
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_APK') and os.getenv('HLE_APPLE_PROFILE_EXPORT'),

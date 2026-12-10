@@ -3307,6 +3307,9 @@ internal object AppleMusicHookProfiles {
                         AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "R",
                         AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "S",
                     ),
+                    contract = RequireFieldOfType(
+                        "com.apple.android.music.listennow.ListenNowEpoxyController\$r0",
+                    ),
                 ),
             ),
             AppleMusicHookPoint.LISTEN_NOW_ARTWORK_RESOLVER to listOf(

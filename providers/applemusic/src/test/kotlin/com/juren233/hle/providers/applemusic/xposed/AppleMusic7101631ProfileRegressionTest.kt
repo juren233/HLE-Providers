@@ -71,6 +71,16 @@ class AppleMusic7101631ProfileRegressionTest {
         assertEquals("xvk", listenNowModel.className)
         assertEquals("R", listenNowModel.runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD))
         assertEquals("S", listenNowModel.runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD))
+        val listenNowRequiredFields = listenNowModel.contract?.requiredFieldContracts().orEmpty()
+        assertEquals(
+            listOf("com.apple.android.music.listennow.ListenNowEpoxyController\$r0"),
+            listenNowRequiredFields.map(RequireFieldOfType::fieldTypeClassName),
+        )
+        assertTrue(
+            listenNowRequiredFields.none {
+                it.fieldTypeClassName == "com.apple.android.music.listennow.ListenNowEpoxyController\$R"
+            },
+        )
 
         assertEquals(
             listOf(
@@ -173,5 +183,59 @@ class AppleMusic7101631ProfileRegressionTest {
         assertSame(LegacySinglePolicy.singleton, resolveComposeNeverEqualPolicySingleton(LegacySinglePolicy::class.java))
         assertSame(DualPolicy.real, resolveComposeNeverEqualPolicySingleton(DualPolicy::class.java))
         assertNull(resolveComposeNeverEqualPolicySingleton(AmbiguousDualPolicy::class.java))
+    }
+
+    private class FakeListenNowCallbackR0
+
+    private class FakeListenNowCallbackLegacyR
+
+    private class FakeListenNowModelWithR0 {
+        @JvmField
+        val l = FakeListenNowCallbackR0()
+    }
+
+    private class FakeListenNowModelWithLegacyR {
+        @JvmField
+        val l = FakeListenNowCallbackLegacyR()
+    }
+
+    @Test
+    fun `1631 listen now model contract passes with r0 field and rejects legacy R field`() {
+        val target = AppleMusicHookProfiles.exactTargets(
+            version,
+            AppleMusicHookPoint.LISTEN_NOW_MODEL,
+        ).single()
+        val lookup: (String) -> Class<*> = { name ->
+            when (name) {
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$r0" ->
+                    FakeListenNowCallbackR0::class.java
+                "com.apple.android.music.listennow.ListenNowEpoxyController\$R" ->
+                    FakeListenNowCallbackLegacyR::class.java
+                else -> throw ClassNotFoundException(name)
+            }
+        }
+
+        val passed = AppleMusicHookContracts.validate(
+            HookContractContext(
+                hookPoint = AppleMusicHookPoint.LISTEN_NOW_MODEL,
+                target = target,
+                clazz = FakeListenNowModelWithR0::class.java,
+                method = null,
+                classLookup = lookup,
+            ),
+        )
+        assertTrue(passed is ContractResult.Passed)
+
+        val rejected = AppleMusicHookContracts.validate(
+            HookContractContext(
+                hookPoint = AppleMusicHookPoint.LISTEN_NOW_MODEL,
+                target = target,
+                clazz = FakeListenNowModelWithLegacyR::class.java,
+                method = null,
+                classLookup = lookup,
+            ),
+        )
+        assertTrue(rejected is ContractResult.Rejected)
+        assertTrue((rejected as ContractResult.Rejected).reason.contains("ListenNowEpoxyController\$r0"))
     }
 }

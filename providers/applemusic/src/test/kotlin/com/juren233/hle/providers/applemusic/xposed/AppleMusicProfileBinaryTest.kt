@@ -106,6 +106,18 @@ class AppleMusicProfileBinaryTest {
                                 put("runtimeMemberNames", buildJsonObject {
                                     target.runtimeMemberNames.forEach { (key, value) -> put(key.name, value) }
                                 })
+                                val requiredFields = target.contract?.requiredFieldContracts().orEmpty()
+                                if (requiredFields.isNotEmpty()) {
+                                    put("requiredFields", buildJsonArray {
+                                        requiredFields.forEach { contract ->
+                                            add(buildJsonObject {
+                                                put("typeName", contract.fieldTypeClassName)
+                                                put("includeStatic", contract.includeStatic)
+                                                contract.fieldName?.let { put("fieldName", it) }
+                                            })
+                                        }
+                                    })
+                                }
                             })
                         }
                     })

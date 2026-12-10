@@ -21,6 +21,11 @@ internal data class AppleStationCatalogResult(
 internal class AppleStationCatalogLookup(
     private val runtime: AppleMusicProviderRuntime,
     private val catalog: AppleInternalCatalogResolver,
+    private val postMain: (Runnable) -> Unit = { runtime.mainHandler.post(it) },
+    private val postMainDelayed: (Runnable, Long) -> Unit = { runnable, delayMs ->
+        runtime.mainHandler.postDelayed(runnable, delayMs)
+    },
+    private val removeMainCallbacks: (Runnable) -> Unit = { runtime.mainHandler.removeCallbacks(it) },
 ) {
     private data class Search(val complete: (List<Any>) -> Unit, val timeout: Runnable)
     private val searches = Collections.synchronizedMap(IdentityHashMap<Any, Search>())
@@ -32,8 +37,11 @@ internal class AppleStationCatalogLookup(
     private var sessionKind: Any? = null
     private lateinit var catalogKind: Any
     private lateinit var artistKind: Any
+    @Volatile
+    private var installed = false
 
     fun install() {
+        installed = false
         val resolver = runtime.hookResolver
         fun method(point: AppleMusicHookPoint) = resolver.resolveMethod(point).method
         val session = resolver.resolveClass(AppleMusicHookPoint.RADIO_SEARCH_SESSION)
@@ -64,6 +72,8 @@ internal class AppleStationCatalogLookup(
             }
             sessionKind = null
         }
+        start = method(AppleMusicHookPoint.RADIO_SEARCH_START)
+        cancel = method(AppleMusicHookPoint.RADIO_SEARCH_CANCEL)
         artistKind = requireNotNull(start.parameterTypes[1].getField(member(AppleMusicRuntimeMember.RADIO_SEARCH_ARTISTS_KIND_FIELD)).get(null))
         catalogKind = requireNotNull(start.parameterTypes[2].getField(member(AppleMusicRuntimeMember.RADIO_SEARCH_CATALOG_KIND_FIELD)).get(null))
         val results = method(AppleMusicHookPoint.RADIO_SEARCH_RESPONSE_RESULTS)
@@ -72,16 +82,17 @@ internal class AppleStationCatalogLookup(
         runtime.hookRegistrar.installHook(method(AppleMusicHookPoint.RADIO_SEARCH_RESULT), after = { chain, _ ->
             val owner = chain.thisObject ?: return@installHook
             val request = searches.remove(owner) ?: return@installHook
-            runtime.mainHandler.removeCallbacks(request.timeout)
+            removeMainCallbacks(request.timeout)
             val entities = runCatching {
                 chain.args.firstOrNull()?.let { results.invoke(it) }?.let { artists.invoke(it) }
                     ?.let { data.invoke(it) as? List<*> }?.filterNotNull().orEmpty()
             }.getOrDefault(emptyList())
-            runtime.mainHandler.post {
-                runCatching { cancel.invoke(owner) }
+            postMain(Runnable {
+                runCatching { if (::cancel.isInitialized) cancel.invoke(owner) }
                 request.complete(entities)
-            }
+            })
         })
+        installed = true
     }
 
     fun lookup(stationId: String, title: String, selection: Int, original: Boolean, active: () -> Boolean, complete: (AppleStationCatalogResult) -> Unit) {
@@ -126,8 +137,8 @@ internal class AppleStationCatalogLookup(
         }
     }
 
-    private fun searchArtists(title: String, complete: (List<Any>) -> Unit) {
-        if (!::constructor.isInitialized) { complete(emptyList()); return }
+    internal fun searchArtists(title: String, complete: (List<Any>) -> Unit) {
+        if (!installed) { complete(emptyList()); return }
         var session: Any? = null
         runCatching {
             val access = catalog.catalogAccess ?: catalog.createCatalogAccess().also { catalog.catalogAccess = it }
@@ -148,17 +159,17 @@ internal class AppleStationCatalogLookup(
             }.also { session = it }
             val timeout = Runnable {
                 searches.remove(owner)?.let {
-                    runCatching { cancel.invoke(owner) }
+                    runCatching { if (::cancel.isInitialized) cancel.invoke(owner) }
                     it.complete(emptyList())
                 }
             }
             searches[owner] = Search(complete, timeout)
-            runtime.mainHandler.postDelayed(timeout, QUERY_TIMEOUT_MS)
+            postMainDelayed(timeout, QUERY_TIMEOUT_MS)
             start.invoke(owner, title, artistKind, catalogKind, linkedMapOf("types" to "artists", "limit" to "5", "include[artists]" to "station"))
         }.onFailure {
             session?.let { owner ->
-                searches.remove(owner)?.let { runtime.mainHandler.removeCallbacks(it.timeout) }
-                runCatching { cancel.invoke(owner) }
+                searches.remove(owner)?.let { removeMainCallbacks(it.timeout) }
+                runCatching { if (::cancel.isInitialized) cancel.invoke(owner) }
             }
             ProviderLogger.error("Apple Music 电台歌手身份查询失败", it)
             complete(emptyList())
@@ -168,8 +179,8 @@ internal class AppleStationCatalogLookup(
     fun clear() {
         val pending = synchronized(searches) { searches.toMap().also { searches.clear() } }
         pending.forEach { (owner, request) ->
-            runtime.mainHandler.removeCallbacks(request.timeout)
-            runCatching { cancel.invoke(owner) }
+            removeMainCallbacks(request.timeout)
+            runCatching { if (::cancel.isInitialized) cancel.invoke(owner) }
             // Complete the serial request so a settings change cannot strand the queue.
             request.complete(emptyList())
         }

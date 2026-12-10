@@ -82,6 +82,61 @@ def binary_name(descriptor):
     return descriptor[1:-1].replace('/', '.') if descriptor.startswith('L') else descriptor
 
 
+def dex_type_assignable_to(ctx, actual_descriptor, expected_descriptor):
+    if actual_descriptor == expected_descriptor:
+        return True
+    if not (actual_descriptor.startswith('L') and actual_descriptor.endswith(';')):
+        return False
+    queue = [binary_name(actual_descriptor)]
+    seen = set()
+    while queue:
+        name = queue.pop(0)
+        if name in seen:
+            continue
+        seen.add(name)
+        cls = ctx.find_class(name)
+        if cls is None:
+            continue
+        candidates = []
+        if cls.superclass_descriptor:
+            candidates.append(cls.superclass_descriptor)
+        candidates.extend(getattr(cls, 'interfaces', None) or [])
+        for desc in candidates:
+            if desc == expected_descriptor:
+                return True
+            if desc.startswith('L') and desc.endswith(';'):
+                queue.append(binary_name(desc))
+    return False
+
+
+def verify_required_fields(ctx, points, require=None):
+    checks = 0
+    errors = []
+    for point, targets in points.items():
+        for target in targets:
+            owner = target['className']
+            for req_field in target.get('requiredFields', []):
+                checks += 1
+                type_name = req_field['typeName']
+                include_static = bool(req_field.get('includeStatic', False))
+                field_name = req_field.get('fieldName')
+                expected_desc = to_dex_type(type_name)
+                matched = any(
+                    (include_static or not (f.access_flags & 0x8))
+                    and (field_name is None or f.name == field_name)
+                    and dex_type_assignable_to(ctx, f.type_descriptor, expected_desc)
+                    for c in lineage(ctx, owner)
+                    for f in c.fields
+                )
+                name_hint = f' (name={field_name})' if field_name is not None else ''
+                message = f'{point}: {owner} contract missing field of type {type_name}{name_hint}'
+                if require is not None:
+                    require(matched, message)
+                elif not matched:
+                    errors.append(message)
+    return checks, errors
+
+
 def lineage(ctx, name):
     seen = set()
     while name and name not in seen:
@@ -461,6 +516,7 @@ def verify_profile(ctx, profile):
             for key, value in target.get('runtimeMemberNames', {}).items():
                 if key.endswith(('_CLASS', '_CLASS_NAME')):
                     require(ctx.find_class(value) is not None, f'{point}.{key}: missing class {value}')
+    contract_checks, _ = verify_required_fields(ctx, points, require=require)
 
     # MainContentActivity still exists in 1606 DEX but is absent from its Manifest.
     registered = manifest_activity_names(ctx.apk_path)
@@ -729,7 +785,7 @@ def verify_profile(ctx, profile):
         semantic_checks, semantic_errors = verify_1607_semantics(ctx, points, profile['id'])
         errors.extend(semantic_errors)
     return dict(profile=profile['id'], groups=len(points), targets=checked, memberChecks=member_checks,
-                semanticChecks=semantic_checks, errors=errors,
+                contractChecks=contract_checks, semanticChecks=semantic_checks, errors=errors,
                 scope='DEX descriptors and member chains; not runtime or UI acceptance')
 
 

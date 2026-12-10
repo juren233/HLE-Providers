@@ -50,7 +50,7 @@ internal fun interface AppleMusicHookContract {
  * 组合契约：必须全部满足。
  */
 internal class AllOfContract(
-    private val contracts: List<AppleMusicHookContract>,
+    internal val contracts: List<AppleMusicHookContract>,
 ) : AppleMusicHookContract {
     constructor(vararg contracts: AppleMusicHookContract) : this(contracts.toList())
 
@@ -88,9 +88,9 @@ internal class AnyOfContract(
  * 契约：类必须包含至少一个指定类型的字段（包括父类）。
  */
 internal class RequireFieldOfType(
-    private val fieldTypeClassName: String,
-    private val includeStatic: Boolean = false,
-    private val fieldName: String? = null,
+    internal val fieldTypeClassName: String,
+    internal val includeStatic: Boolean = false,
+    internal val fieldName: String? = null,
 ) : AppleMusicHookContract {
     override fun validate(context: HookContractContext): ContractResult {
         val clazz = context.clazz ?: context.method?.declaringClass
@@ -430,3 +430,13 @@ internal object AppleMusicHookContracts {
         return ContractResult.Passed
     }
 }
+
+/**
+ * 递归展开 [AllOfContract] 收集静态字段契约，供档案导出与 DEX 静态校验脚本消费。
+ */
+internal fun AppleMusicHookContract.requiredFieldContracts(): List<RequireFieldOfType> =
+    when (this) {
+        is RequireFieldOfType -> listOf(this)
+        is AllOfContract -> contracts.flatMap { it.requiredFieldContracts() }
+        else -> emptyList()
+    }
