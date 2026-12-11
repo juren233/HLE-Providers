@@ -19,6 +19,8 @@ internal class AppleRadioStationMetadataHooks(
     private val bindings: AppleDataBindingMetadataHooks,
     private val catalog: AppleInternalCatalogResolver,
     private val originalEnabled: () -> Boolean,
+    private val nowMs: () -> Long = SystemClock::uptimeMillis,
+    private val postMain: (Runnable) -> Unit = { runtime.mainHandler.post(it) },
     private val invalidate: (String, String) -> Unit,
 ) {
     private class Station(val id: String, val nativeTitle: String, val generation: Long) {
@@ -40,7 +42,7 @@ internal class AppleRadioStationMetadataHooks(
     private val queue = ArrayDeque<Work>()
     private var running = false
     @Volatile private var generation = 0L
-    private val lookup = AppleStationCatalogLookup(runtime, catalog)
+    private val lookup = AppleStationCatalogLookup(runtime, catalog, postMain = postMain)
     private var stationClass: Class<*>? = null
     private var entityId: Method? = null
 
@@ -64,7 +66,7 @@ internal class AppleRadioStationMetadataHooks(
         val station = stations.getOrPut(id) { Station(id, title, generation) }
         entities[entity] = station
         while (stations.size > 128) stations.remove(stations.keys.first())
-        if (!station.pending && station.identity == null && SystemClock.uptimeMillis() >= station.nextLookupAt &&
+        if (!station.pending && station.identity == null && nowMs() >= station.nextLookupAt &&
             (originalEnabled() || storefrontForContentUiLanguage(catalog.contentUiLanguageSelection) != null)) {
             enqueue(station) { done ->
                 val selection = catalog.contentUiLanguageSelection
@@ -72,7 +74,7 @@ internal class AppleRadioStationMetadataHooks(
                     if (current(station)) {
                         station.configured = result.configuredTitle
                         station.identity = result.identity
-                        station.nextLookupAt = SystemClock.uptimeMillis() + 60_000L
+                        station.nextLookupAt = nowMs() + 60_000L
                         val artist = result.artist
                         val artistId = result.identity?.artistId
                         if (artist != null && artistId != null) {
@@ -123,7 +125,7 @@ internal class AppleRadioStationMetadataHooks(
         }
         val language = supportedOriginalLanguageOrNull(original.language) ?: return
         val storefront = storefrontForOriginalLanguage(language) ?: return
-        if (station.pending || station.requestedLanguage == language || SystemClock.uptimeMillis() < station.nextOriginalAt) return
+        if (station.pending || station.requestedLanguage == language || nowMs() < station.nextOriginalAt) return
         enqueue(station) { done ->
             lookup.stationTitle(station.id, storefront, language) { title ->
                 if (current(station) && originalEnabled() && title != null) {
@@ -131,7 +133,7 @@ internal class AppleRadioStationMetadataHooks(
                     station.requestedLanguage = language
                     publish(station)
                 }
-                station.nextOriginalAt = SystemClock.uptimeMillis() + 60_000L
+                station.nextOriginalAt = nowMs() + 60_000L
                 done()
             }
         }
@@ -143,7 +145,7 @@ internal class AppleRadioStationMetadataHooks(
         if (station.pending || queue.size >= 32) return
         station.pending = true
         queue += Work(station, run)
-        runtime.mainHandler.post(::drain)
+        postMain(Runnable(::drain))
     }
 
     private fun drain() {
@@ -158,11 +160,11 @@ internal class AppleRadioStationMetadataHooks(
                     finished = true
                     work.station.pending = false
                     running = false
-                    runtime.mainHandler.post(::drain)
+                    postMain(Runnable(::drain))
                 }
             }
             runCatching { work.run(done) }.onFailure {
-                work.station.nextLookupAt = SystemClock.uptimeMillis() + 60_000L
+                work.station.nextLookupAt = nowMs() + 60_000L
                 done()
                 ProviderLogger.error("Apple Music 电台名称解析失败", it)
             }
@@ -180,16 +182,16 @@ internal class AppleRadioStationMetadataHooks(
     private fun postBinding(binding: Any, station: Station) {
         val weak = WeakReference(binding)
         val expected = bound[binding] ?: return
-        runtime.mainHandler.post {
-            val currentBinding = weak.get() ?: return@post
-            if (!current(station) || bound[currentBinding] !== expected || bindings.generation(currentBinding) != expected.generation) return@post
+        postMain(Runnable {
+            val currentBinding = weak.get() ?: return@Runnable
+            if (!current(station) || bound[currentBinding] !== expected || bindings.generation(currentBinding) != expected.generation) return@Runnable
             runCatching {
                 // Only title belongs to the artist station; retain the native "Radio Station" subtitle.
                 val applied = bindings.applyAliasVariables(currentBinding, DataBindingAliasValues(station.title(), null))
                 if (applied.titleApplied) bindings.executePending(currentBinding)
                 diagnostic("station_binding") { "stationId=${station.id}, titleApplied=${applied.titleApplied}, text=${station.title()}" }
             }.onFailure { ProviderLogger.error("Apple Music 电台卡片名称回绑失败", it) }
-        }
+        })
     }
 
     fun clear() {

@@ -100,6 +100,7 @@ internal enum class AppleMusicHookPoint {
     BROWSE_COMPOSER_USE_SCOPE,
     BROWSE_SCOPE_INVALIDATE,
     RADIO_STATION_CLASS,
+    PLAYLIST_ENTITY_CLASS,
     RADIO_SEARCH_SESSION,
     RADIO_SEARCH_START,
     RADIO_SEARCH_RESULT,
@@ -429,7 +430,9 @@ internal enum class AppleMusicRuntimeMember {
     CATALOG_ENTITY_ATTRIBUTES_METHOD,
     CATALOG_ATTRIBUTES_PLAY_PARAMS_METHOD,
     CATALOG_PLAY_PARAMS_CATALOG_ID_METHOD,
+    PLAYLIST_CATALOG_ID_METHOD,
     CATALOG_ATTRIBUTES_NAME_METHOD,
+    CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD,
     CATALOG_ATTRIBUTES_ARTIST_NAME_METHOD,
     CATALOG_ATTRIBUTES_ALBUM_NAME_METHOD,
     CATALOG_ATTRIBUTES_ARTIST_ID_METHOD,
@@ -4020,6 +4023,14 @@ internal object AppleMusicHookProfiles {
             AppleMusicHookPoint.RADIO_STATION_CLASS to listOf(
                 AppleMusicHookTarget("com.apple.android.music.mediaapi.models.RadioStation"),
             ),
+            AppleMusicHookPoint.PLAYLIST_ENTITY_CLASS to listOf(
+                AppleMusicHookTarget(
+                    className = "com.apple.android.music.mediaapi.models.Playlist",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.PLAYLIST_CATALOG_ID_METHOD to "catalogId",
+                    ),
+                ),
+            ),
             // Original constructors and descriptors, including the host's shaded CoroutineScope.
             // An isolated search session supplies candidates only; artist.station must prove identity.
             AppleMusicHookPoint.RADIO_SEARCH_SESSION to listOf(
@@ -4876,6 +4887,8 @@ internal object AppleMusicHookProfiles {
                     AppleMusicRuntimeMember.CATALOG_PLAY_PARAMS_CATALOG_ID_METHOD to
                         "getCatalogId",
                     AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_NAME_METHOD to "getName",
+                    AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD to
+                        "getCuratorName",
                     AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ARTIST_NAME_METHOD to
                         "getArtistName",
                     AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ALBUM_NAME_METHOD to
@@ -6533,6 +6546,7 @@ internal class AppleMusicHookResolver(
             AppleMusicHookPoint.BROWSE_COMPOSER_USE_SCOPE,
             AppleMusicHookPoint.BROWSE_SCOPE_INVALIDATE,
             AppleMusicHookPoint.RADIO_STATION_CLASS,
+            AppleMusicHookPoint.PLAYLIST_ENTITY_CLASS,
             AppleMusicHookPoint.RADIO_SEARCH_SESSION,
             AppleMusicHookPoint.RADIO_SEARCH_START,
             AppleMusicHookPoint.RADIO_SEARCH_RESULT,

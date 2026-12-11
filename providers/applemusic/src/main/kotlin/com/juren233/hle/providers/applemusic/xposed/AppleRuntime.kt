@@ -56,6 +56,28 @@ internal fun AppleMusicProviderRuntime.profiledRecyclerNotifyItemChanged(): Meth
     else hookResolver.resolveMethod(point).method
 }
 
+internal fun findUniqueProfiledMethod(
+    clazz: Class<*>,
+    target: AppleMusicHookTarget,
+): Method? = clazz.declaredMethods
+    .asSequence()
+    .filter { method -> target.includeSynthetic || (!method.isSynthetic && !method.isBridge) }
+    .filter { method -> target.methodName == null || method.name == target.methodName }
+    .filter { method -> target.parameterCount == null || method.parameterCount == target.parameterCount }
+    .filter { method ->
+        val expected = target.parameterTypeNames
+        expected == null || (
+            expected.size == method.parameterTypes.size &&
+                expected.indices.all { index ->
+                    expected[index] == null || expected[index] == method.parameterTypes[index].name
+                }
+            )
+    }
+    .filter { method -> target.returnTypeName == null || method.returnType.name == target.returnTypeName }
+    .filter { method -> target.isStatic == null || Modifier.isStatic(method.modifiers) == target.isStatic }
+    .singleOrNull()
+    ?.apply { isAccessible = true }
+
 internal object AppleReflection {
     private val methodsByClass =
         ConcurrentHashMap<Class<*>, Map<String, List<Method>>>()

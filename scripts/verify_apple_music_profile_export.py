@@ -337,6 +337,13 @@ def verify_1607_semantics(ctx, points, profile_id=''):
     return checks, errors
 
 
+def verify_playlist_entity_members(points, method):
+    if points.get('PLAYLIST_ENTITY_CLASS'):
+        playlist = points['PLAYLIST_ENTITY_CLASS'][0]
+        method(playlist['className'], playlist['runtimeMemberNames']['PLAYLIST_CATALOG_ID_METHOD'],
+               [], 'java.lang.String', False)
+
+
 def verify_profile(ctx, profile):
     points = profile['hookPoints']
     errors = []
@@ -773,6 +780,8 @@ def verify_profile(ctx, profile):
         provider = one('LYRICS_SHARE_FILE_PROVIDER_OPEN')
         method(provider['className'], provider['runtimeMemberNames']['LYRICS_SHARE_FILE_PROVIDER_URI_METHOD'],
                ['android.content.Context', 'java.io.File', 'java.lang.String'], 'android.net.Uri', True)
+
+    verify_playlist_entity_members(points, method)
 
     semantic_checks = 0
     if profile['id'] in ('am-7.0.0-beta-1607', 'am-7.0.0-beta-1609',

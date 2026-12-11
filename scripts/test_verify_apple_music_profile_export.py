@@ -10,8 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from verify_apple_music_profiles import ApkDexContext, DexClass, DexField, DexMethod, DexParser
-from verify_apple_music_profile_export import matching_methods, verify_profile, verify_required_fields
+from verify_apple_music_profiles import ApkDexContext, DexClass, DexField, DexMethod, DexParser, to_dex_type
+from verify_apple_music_1607_members import verify_catalog_attributes_members
+from verify_apple_music_profile_export import (
+    matching_methods,
+    verify_playlist_entity_members,
+    verify_profile,
+    verify_required_fields,
+)
 
 
 class SignatureTest(unittest.TestCase):
@@ -137,6 +143,108 @@ class RequiredFieldsContractTest(unittest.TestCase):
                 self.assertIn(req['typeName'], errors[0])
 
 
+class PlaylistAndCuratorMemberTest(unittest.TestCase):
+    @staticmethod
+    def _context(classes):
+        class Context:
+            def find_class(self, name):
+                return classes.get(name)
+        return Context()
+
+    @staticmethod
+    def _method_checker(ctx, errors):
+        def method(owner, name, params=None, returns=None, static=None):
+            t = dict(className=owner, methodName=name, parameterTypeNames=params,
+                     returnTypeName=returns, isStatic=static)
+            found = matching_methods(ctx, t) if owner else []
+            if len(found) != 1:
+                errors.append(f'{owner}#{name}: expected one matching member, got {len(found)}')
+                return None
+            return found[0]
+        return method
+
+    def test_playlist_catalog_id_method_passes_and_rejects_tampered_name(self):
+        media_entity = DexClass(
+            'Lcom/apple/android/music/mediaapi/models/MediaEntity;',
+            'Ljava/lang/Object;',
+            [],
+            1,
+            methods=[DexMethod('catalogId', '', 'Ljava/lang/String;', [], 1)],
+        )
+        playlist = DexClass(
+            'Lcom/apple/android/music/mediaapi/models/Playlist;',
+            'Lcom/apple/android/music/mediaapi/models/MediaEntity;',
+            [],
+            1,
+        )
+        ctx = self._context({
+            'com.apple.android.music.mediaapi.models.MediaEntity': media_entity,
+            'com.apple.android.music.mediaapi.models.Playlist': playlist,
+        })
+        points = {
+            'PLAYLIST_ENTITY_CLASS': [{
+                'className': 'com.apple.android.music.mediaapi.models.Playlist',
+                'runtimeMemberNames': {'PLAYLIST_CATALOG_ID_METHOD': 'catalogId'},
+            }],
+        }
+        errors = []
+        verify_playlist_entity_members(points, self._method_checker(ctx, errors))
+        self.assertEqual([], errors)
+
+        tampered = copy.deepcopy(points)
+        tampered['PLAYLIST_ENTITY_CLASS'][0]['runtimeMemberNames']['PLAYLIST_CATALOG_ID_METHOD'] = 'wrongId'
+        tampered_errors = []
+        verify_playlist_entity_members(tampered, self._method_checker(ctx, tampered_errors))
+        self.assertEqual(1, len(tampered_errors))
+        self.assertIn('Playlist#wrongId', tampered_errors[0])
+
+    def test_catalog_attributes_curator_name_passes_and_rejects_tampered_name(self):
+        attributes = DexClass(
+            'Lcom/apple/android/music/mediaapi/models/internals/Attributes;',
+            'Ljava/lang/Object;',
+            [],
+            1,
+            methods=[
+                DexMethod('getName', '', 'Ljava/lang/String;', [], 1),
+                DexMethod('getArtistName', '', 'Ljava/lang/String;', [], 1),
+                DexMethod('getAlbumName', '', 'Ljava/lang/String;', [], 1),
+                DexMethod('getCuratorName', '', 'Ljava/lang/String;', [], 1),
+                DexMethod('getIsrc', '', 'Ljava/lang/String;', [], 1),
+                DexMethod('getGenreName', '', 'Ljava/lang/String;', [], 1),
+                DexMethod('getGenreNames', '', '[Ljava/lang/String;', [], 1),
+            ],
+        )
+        ctx = self._context({
+            'com.apple.android.music.mediaapi.models.internals.Attributes': attributes,
+        })
+        catalog = {
+            'CATALOG_ATTRIBUTES_NAME_METHOD': 'getName',
+            'CATALOG_ATTRIBUTES_ARTIST_NAME_METHOD': 'getArtistName',
+            'CATALOG_ATTRIBUTES_ALBUM_NAME_METHOD': 'getAlbumName',
+            'CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD': 'getCuratorName',
+            'CATALOG_ATTRIBUTES_ISRC_METHOD': 'getIsrc',
+            'CATALOG_ATTRIBUTES_GENRE_NAME_METHOD': 'getGenreName',
+            'CATALOG_ATTRIBUTES_GENRE_NAMES_METHOD': 'getGenreNames',
+        }
+        errors = []
+        verify_catalog_attributes_members(
+            catalog,
+            'com.apple.android.music.mediaapi.models.internals.Attributes',
+            self._method_checker(ctx, errors),
+        )
+        self.assertEqual([], errors)
+
+        tampered = dict(catalog, CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD='getWrongCurator')
+        tampered_errors = []
+        verify_catalog_attributes_members(
+            tampered,
+            'com.apple.android.music.mediaapi.models.internals.Attributes',
+            self._method_checker(ctx, tampered_errors),
+        )
+        self.assertEqual(1, len(tampered_errors))
+        self.assertIn('Attributes#getWrongCurator', tampered_errors[0])
+
+
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_1629_APK') and os.getenv('HLE_APPLE_PROFILE_1629_EXPORT'),
                      'requires original 1629 APK and current Kotlin profile export')
 class Actual1629ApkMutationTest(unittest.TestCase):
@@ -220,6 +328,15 @@ class Actual1631ApkMutationTest(unittest.TestCase):
         header = copy.deepcopy(self.profile)
         header['hookPoints']['LISTEN_NOW_SECTION_HEADER_MODEL'][0]['runtimeMemberNames']['LISTEN_NOW_HEADER_TITLE_FIELD'] = 'x'
         self.assertTrue(any('jne.x' in e for e in verify_profile(self.ctx, header)['errors']))
+
+        playlist = copy.deepcopy(self.profile)
+        playlist['hookPoints']['PLAYLIST_ENTITY_CLASS'][0]['runtimeMemberNames']['PLAYLIST_CATALOG_ID_METHOD'] = 'wrongId'
+        self.assertTrue(any('Playlist#wrongId' in e for e in verify_profile(self.ctx, playlist)['errors']))
+
+        curator = copy.deepcopy(self.profile)
+        curator['hookPoints']['MEDIA_API_REPOSITORY_HOLDER_CLASS'][0]['runtimeMemberNames'][
+            'CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD'] = 'wrongCurator'
+        self.assertTrue(any('Attributes#wrongCurator' in e for e in verify_profile(self.ctx, curator)['errors']))
 
     def test_1631_stale_listen_now_contract_is_rejected_and_exits_nonzero(self):
         stale = copy.deepcopy(self.profile)

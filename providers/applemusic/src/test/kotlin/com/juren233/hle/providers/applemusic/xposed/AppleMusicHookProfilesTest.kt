@@ -1098,6 +1098,8 @@ class AppleMusicHookProfilesTest {
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_PLAY_PARAMS_METHOD to "getPlayParams",
                 AppleMusicRuntimeMember.CATALOG_PLAY_PARAMS_CATALOG_ID_METHOD to "getCatalogId",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_NAME_METHOD to "getName",
+                AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD to
+                    "getCuratorName",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ARTIST_NAME_METHOD to "getArtistName",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ALBUM_NAME_METHOD to "getAlbumName",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ARTIST_ID_METHOD to "getArtistId",

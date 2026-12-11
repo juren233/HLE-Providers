@@ -42,6 +42,7 @@ class AppleMusic653ProfileRegressionTest {
                     AppleMusicHookPoint.BROWSE_COMPOSER_USE_SCOPE,
                     AppleMusicHookPoint.BROWSE_SCOPE_INVALIDATE,
                     AppleMusicHookPoint.RADIO_STATION_CLASS,
+                    AppleMusicHookPoint.PLAYLIST_ENTITY_CLASS,
                     AppleMusicHookPoint.RADIO_SEARCH_SESSION,
                     AppleMusicHookPoint.RADIO_SEARCH_START,
                     AppleMusicHookPoint.RADIO_SEARCH_RESULT,

@@ -7,6 +7,12 @@ The checks establish member compatibility, not execution or visual acceptance.
 """
 
 
+def verify_catalog_attributes_members(catalog, attributes, method):
+    for suffix in ['NAME', 'ARTIST_NAME', 'ALBUM_NAME', 'CURATOR_NAME', 'ISRC', 'GENRE_NAME', 'GENRE_NAMES']:
+        result = '[Ljava.lang.String;' if suffix == 'GENRE_NAMES' else 'java.lang.String'
+        method(attributes, catalog['CATALOG_ATTRIBUTES_' + suffix + '_METHOD'], [], result, False)
+
+
 def verify_consumer_members(ctx, points, field, method, require, version_code=1607):
     # Consumer roles are unchanged in 1609/1611/1613/1614/1622/1624/1626/1629/1631; their Media3, lifecycle,
     # OkHttp and Compose binary types moved. Keep the old APK contracts isolated from the new maps.
@@ -187,9 +193,7 @@ def verify_consumer_members(ctx, points, field, method, require, version_code=16
         method(entity, catalog['CATALOG_ENTITY_' + suffix + '_METHOD'], [], result, False)
     method(attributes, catalog['CATALOG_ATTRIBUTES_PLAY_PARAMS_METHOD'], [], params, False)
     method(params, catalog['CATALOG_PLAY_PARAMS_CATALOG_ID_METHOD'], [], 'java.lang.String', False)
-    for suffix in ['NAME', 'ARTIST_NAME', 'ALBUM_NAME', 'ISRC', 'GENRE_NAME', 'GENRE_NAMES']:
-        result = '[Ljava.lang.String;' if suffix == 'GENRE_NAMES' else 'java.lang.String'
-        method(attributes, catalog['CATALOG_ATTRIBUTES_' + suffix + '_METHOD'], [], result, False)
+    verify_catalog_attributes_members(catalog, attributes, method)
     for suffix in ['NAME', 'ARTIST_NAME', 'ALBUM_NAME']:
         method(attributes, catalog['CATALOG_ATTRIBUTES_SET_' + suffix + '_METHOD'], ['java.lang.String'], 'void', False)
     method('com.apple.android.music.mediaapi.models.internals.Relationship',

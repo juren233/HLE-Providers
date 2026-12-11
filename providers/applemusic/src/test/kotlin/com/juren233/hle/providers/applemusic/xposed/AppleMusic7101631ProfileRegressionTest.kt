@@ -110,6 +110,24 @@ class AppleMusic7101631ProfileRegressionTest {
         assertEquals(listOf("I", "H"), headers.map(AppleMusicHookTarget::methodName))
         assertEquals("l", headers[0].runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_HEADER_TITLE_FIELD))
         assertEquals("x", headers[0].runtimeMemberName(AppleMusicRuntimeMember.LISTEN_NOW_HEADER_SUBTITLE_FIELD))
+
+        val playlist = AppleMusicHookProfiles.exactTargets(
+            version,
+            AppleMusicHookPoint.PLAYLIST_ENTITY_CLASS,
+        ).single()
+        assertEquals("com.apple.android.music.mediaapi.models.Playlist", playlist.className)
+        assertEquals(
+            "catalogId",
+            playlist.runtimeMemberName(AppleMusicRuntimeMember.PLAYLIST_CATALOG_ID_METHOD),
+        )
+        val mediaApiHolder = AppleMusicHookProfiles.exactTargets(
+            version,
+            AppleMusicHookPoint.MEDIA_API_REPOSITORY_HOLDER_CLASS,
+        ).single()
+        assertEquals(
+            "getCuratorName",
+            mediaApiHolder.runtimeMemberName(AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD),
+        )
     }
 
     @Test
