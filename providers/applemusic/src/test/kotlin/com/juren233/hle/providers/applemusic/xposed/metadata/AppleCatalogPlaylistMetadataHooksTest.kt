@@ -420,7 +420,7 @@ class AppleCatalogPlaylistMetadataHooksTest {
             fx.flushDelayed()
             assertEquals(1, fx.batchQueries.size)
             assertEquals("us", fx.batchQueries[0].first)
-            assertEquals("zh-Hans", fx.batchQueries[0].second)
+            assertEquals("zh-Hans-CN", fx.batchQueries[0].second)
             assertEquals(20, fx.batchQueries[0].third.size)
             assertEquals("pl.list1", fx.batchQueries[0].third.first())
             assertEquals("pl.list20", fx.batchQueries[0].third.last())

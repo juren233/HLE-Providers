@@ -629,11 +629,13 @@ internal class AppleContentLocalizationHooks(
             localizedStorefrontHeaderValue(
                 storefront = storefront,
                 currentValue = sourceStorefrontHeader,
+                language = language,
             )
         val targetRequestStorefrontHeader =
             localizedStorefrontHeaderValue(
                 storefront = storefront,
                 currentValue = sourceRequestStorefrontHeader,
+                language = language,
             )
         val hasHeaderChanges =
             sourceAcceptLanguage != language ||

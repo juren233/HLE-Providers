@@ -186,7 +186,7 @@ internal fun storefrontForContentUiLanguage(selection: Int): String? = when (sel
 internal fun languageTagsForContentUiLanguage(selection: Int): List<String> = when (selection) {
     AppleMusicPreferenceKeys.APPLE_MUSIC_CONTENT_UI_LANGUAGE_ZH_HANS_CN -> listOf("zh-CN")
     AppleMusicPreferenceKeys.APPLE_MUSIC_CONTENT_UI_LANGUAGE_ZH_HANS_US ->
-        listOf("zh-Hans", "zh-CN")
+        listOf("zh-Hans-CN", "zh-CN")
     AppleMusicPreferenceKeys.APPLE_MUSIC_CONTENT_UI_LANGUAGE_ZH_HANT_HK -> listOf("zh-HK")
     AppleMusicPreferenceKeys.APPLE_MUSIC_CONTENT_UI_LANGUAGE_ZH_HANT_TW -> listOf("zh-TW")
     AppleMusicPreferenceKeys.APPLE_MUSIC_CONTENT_UI_LANGUAGE_KO_KR -> listOf("ko-KR")
@@ -197,9 +197,21 @@ internal fun languageTagsForContentUiLanguage(selection: Int): List<String> = wh
 internal fun languageTagForContentUiLanguage(selection: Int): String? =
     languageTagsForContentUiLanguage(selection).firstOrNull()
 
+internal fun iTunesStorefrontLanguageId(language: String?): String? =
+    when (language?.trim()?.lowercase()?.replace("_", "-")) {
+        "zh-hans", "zh-hans-cn", "zh-cn", "zh-sg" -> "19"
+        "zh-hant", "zh-hant-tw", "zh-tw", "zh-hant-hk", "zh-hk", "zh-hant-mo", "zh-mo" -> "18"
+        "ja", "ja-jp" -> "9"
+        "ko", "ko-kr" -> "13"
+        "en-gb" -> "2"
+        "en", "en-us" -> "1"
+        else -> null
+    }
+
 internal fun localizedStorefrontHeaderValue(
     storefront: String,
     currentValue: String?,
+    language: String? = null,
 ): String? {
     val storefrontId = when (storefront.trim().lowercase()) {
         "us" -> "143441"
@@ -220,7 +232,14 @@ internal fun localizedStorefrontHeaderValue(
         else -> null
     } ?: return null
     val suffix = currentValue.orEmpty().dropWhile(Char::isDigit)
-    return storefrontId + suffix
+    val langId = iTunesStorefrontLanguageId(language) ?: return storefrontId + suffix
+    return when {
+        suffix.isBlank() -> "$storefrontId-$langId,31 t:music31"
+        suffix.startsWith("-") && suffix.getOrNull(1)?.isDigit() == true ->
+            "$storefrontId-$langId" + suffix.drop(1).dropWhile(Char::isDigit)
+        suffix.startsWith(",") -> "$storefrontId-$langId$suffix"
+        else -> "$storefrontId-$langId,31 t:music31"
+    }
 }
 
 internal fun normalizedArtistNameKey(value: String): String = value

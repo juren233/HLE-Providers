@@ -851,13 +851,13 @@ class AppleInternalCatalogResolverTest {
             )
         )
         assertEquals(
-            "zh-Hans",
+            "zh-Hans-CN",
             languageTagForContentUiLanguage(
                 constants.APPLE_MUSIC_CONTENT_UI_LANGUAGE_ZH_HANS_US
             )
         )
         assertEquals(
-            listOf("zh-Hans", "zh-CN"),
+            listOf("zh-Hans-CN", "zh-CN"),
             languageTagsForContentUiLanguage(
                 constants.APPLE_MUSIC_CONTENT_UI_LANGUAGE_ZH_HANS_US
             )
@@ -915,6 +915,98 @@ class AppleInternalCatalogResolverTest {
             localizedStorefrontHeaderValue(
                 storefront = "unknown",
                 currentValue = "143441-1,29",
+            ),
+        )
+    }
+
+    @Test
+    fun `rewrites Apple storefront header with language code suffix`() {
+        assertEquals(
+            "143441-19,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "us",
+                currentValue = null,
+                language = "zh-Hans-CN",
+            ),
+        )
+        assertEquals(
+            "143441-19,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "us",
+                currentValue = "143467-2,31 t:music31",
+                language = "zh-Hans-CN",
+            ),
+        )
+        assertEquals(
+            "143462-9,29",
+            localizedStorefrontHeaderValue(
+                storefront = "jp",
+                currentValue = "143441-1,29",
+                language = "ja-JP",
+            ),
+        )
+        assertEquals(
+            "143463-18,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "hk",
+                currentValue = null,
+                language = "zh-HK",
+            ),
+        )
+        assertEquals(
+            "143470-18,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "tw",
+                currentValue = null,
+                language = "zh-TW",
+            ),
+        )
+        assertEquals(
+            "143466-13,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "kr",
+                currentValue = null,
+                language = "ko-KR",
+            ),
+        )
+        assertEquals(
+            "143515-19,29",
+            localizedStorefrontHeaderValue(
+                storefront = "mo",
+                currentValue = "143465-19,29",
+                language = null,
+            ),
+        )
+        assertEquals(
+            "143441-19,29",
+            localizedStorefrontHeaderValue(
+                storefront = "us",
+                currentValue = "143441,29",
+                language = "zh_Hans_CN",
+            ),
+        )
+        assertEquals(
+            "143441-1,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "us",
+                currentValue = "143441-abc",
+                language = "en-US",
+            ),
+        )
+        assertEquals(
+            "143441-2,31 t:music31",
+            localizedStorefrontHeaderValue(
+                storefront = "us",
+                currentValue = "143441-1,31 t:music31",
+                language = "en-GB",
+            ),
+        )
+        assertEquals(
+            "143441-19,29",
+            localizedStorefrontHeaderValue(
+                storefront = "us",
+                currentValue = "143465-19,29",
+                language = "fr-FR",
             ),
         )
     }
