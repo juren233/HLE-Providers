@@ -79,6 +79,11 @@ class AppleMusicProfileBinaryTest {
         verify(AppleMusicVersion("7.1.0-beta", 1631L), "HLE_APPLE_MUSIC_1631_APK", "HLE_APPLE_PROFILE_1631_EXPORT")
     }
 
+    @Test
+    fun `all current 1635 targets and member chains match the original APK`() {
+        verify(AppleMusicVersion("7.1.0", 1635L), "HLE_APPLE_MUSIC_1635_APK", "HLE_APPLE_PROFILE_1635_EXPORT")
+    }
+
     private fun verify(version: AppleMusicVersion, apkVariable: String, exportVariable: String) {
         val apk = System.getenv(apkVariable)
         assumeTrue("Set $apkVariable to the original ${version.displayName} base.apk", !apk.isNullOrBlank())

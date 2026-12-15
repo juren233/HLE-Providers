@@ -373,6 +373,100 @@ class Actual1631ApkMutationTest(unittest.TestCase):
             os.unlink(tmp_path)
 
 
+@unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_1635_APK') and os.getenv('HLE_APPLE_PROFILE_1635_EXPORT'),
+                     'requires original 1635 APK and current Kotlin profile export')
+class Actual1635ApkMutationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ctx = ApkDexContext(os.environ['HLE_APPLE_MUSIC_1635_APK'])
+        with open(os.environ['HLE_APPLE_PROFILE_1635_EXPORT']) as stream:
+            cls.profile = json.load(stream)
+
+    def test_current_1635_profile(self):
+        result = verify_profile(self.ctx, self.profile)
+        self.assertEqual([], result['errors'])
+        self.assertGreater(result['contractChecks'], 0)
+        self.assertGreater(result['semanticChecks'], 0)
+
+    def test_1635_structural_guards_reject_legacy_members(self):
+        custom = copy.deepcopy(self.profile)
+        custom['hookPoints']['APPLE_CUSTOM_TEXT_VIEW'][0]['runtimeMemberNames'][
+            'CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD'] = 'g'
+        self.assertTrue(any('inlined' in e for e in verify_profile(self.ctx, custom)['errors']))
+
+        session = copy.deepcopy(self.profile)
+        session['hookPoints']['RADIO_SEARCH_SESSION'][0]['runtimeMemberNames'][
+            'RADIO_SEARCH_SESSION_KIND_CLASS'] = 'com.apple.android.music.mediaapi.repository.MediaApiRepository$SearchSessionType'
+        self.assertTrue(any('SearchSessionType' in e for e in verify_profile(self.ctx, session)['errors']))
+
+        routes = copy.deepcopy(self.profile)
+        routes['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][2]['methodName'] = 'a'
+        self.assertTrue(any('wrong catalogue route' in e for e in verify_profile(self.ctx, routes)['errors']))
+
+        batch = copy.deepcopy(self.profile)
+        batch['hookPoints']['MEDIA_API_CATALOG_REQUEST_EXECUTOR'][1]['parameterTypeNames'][4] = 'java.util.LinkedHashMap'
+        self.assertTrue(any('idsMap(java.util.Map)' in e for e in verify_profile(self.ctx, batch)['errors']))
+
+        sheet = copy.deepcopy(self.profile)
+        sheet['hookPoints']['IN_APP_ACTION_SHEET_BINDING'][0]['className'] = 't1a'
+        self.assertTrue(any('action sheet binding' in e for e in verify_profile(self.ctx, sheet)['errors']))
+
+        listen_now = copy.deepcopy(self.profile)
+        listen_now['hookPoints']['LISTEN_NOW_MODEL'][0]['runtimeMemberNames']['LISTEN_NOW_MODEL_TITLE_FIELD'] = 'M'
+        self.assertTrue(any('zwk.M' in e for e in verify_profile(self.ctx, listen_now)['errors']))
+
+        extra = copy.deepcopy(self.profile)
+        extra['hookPoints']['LISTEN_NOW_EXTRA_MODELS'][0]['runtimeMemberNames']['LISTEN_NOW_MODEL_TITLE_FIELD'] = 'U'
+        self.assertTrue(any('pfg.U' in e for e in verify_profile(self.ctx, extra)['errors']))
+
+        header = copy.deepcopy(self.profile)
+        header['hookPoints']['LISTEN_NOW_SECTION_HEADER_MODEL'][0]['runtimeMemberNames']['LISTEN_NOW_HEADER_TITLE_FIELD'] = 'x'
+        self.assertTrue(any('pme.x' in e for e in verify_profile(self.ctx, header)['errors']))
+
+        playlist = copy.deepcopy(self.profile)
+        playlist['hookPoints']['PLAYLIST_ENTITY_CLASS'][0]['runtimeMemberNames']['PLAYLIST_CATALOG_ID_METHOD'] = 'wrongId'
+        self.assertTrue(any('Playlist#wrongId' in e for e in verify_profile(self.ctx, playlist)['errors']))
+
+        curator = copy.deepcopy(self.profile)
+        curator['hookPoints']['MEDIA_API_REPOSITORY_HOLDER_CLASS'][0]['runtimeMemberNames'][
+            'CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD'] = 'wrongCurator'
+        self.assertTrue(any('Attributes#wrongCurator' in e for e in verify_profile(self.ctx, curator)['errors']))
+
+    def test_1635_stale_listen_now_contract_is_rejected_and_exits_nonzero(self):
+        stale = copy.deepcopy(self.profile)
+        req_fields = stale['hookPoints']['LISTEN_NOW_MODEL'][0]['requiredFields']
+        self.assertTrue(any(
+            f['typeName'] == 'com.apple.android.music.listennow.ListenNowEpoxyController$r0'
+            for f in req_fields
+        ))
+        req_fields[0]['typeName'] = 'com.apple.android.music.listennow.ListenNowEpoxyController$R'
+        errors = verify_profile(self.ctx, stale)['errors']
+        self.assertTrue(any('ListenNowEpoxyController$R' in e for e in errors), errors)
+
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as tmp:
+            json.dump(stale, tmp)
+            tmp_path = tmp.name
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).with_name('verify_apple_music_profile_export.py')),
+                    '--apk',
+                    os.environ['HLE_APPLE_MUSIC_1635_APK'],
+                    '--profiles-json',
+                    tmp_path,
+                    '--profile-id',
+                    'am-7.1.0-1635',
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(0, proc.returncode)
+            self.assertIn('ListenNowEpoxyController$R', proc.stdout + proc.stderr)
+        finally:
+            os.unlink(tmp_path)
+
+
 @unittest.skipUnless(os.getenv('HLE_APPLE_MUSIC_APK') and os.getenv('HLE_APPLE_PROFILE_EXPORT'),
                      'requires original APK and current Kotlin profile export')
 class ActualApkMutationTest(unittest.TestCase):

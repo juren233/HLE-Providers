@@ -2991,6 +2991,431 @@ internal object AppleMusicHookProfiles {
      * d56b8cfbda542474e77bdc3d7f7a037714e143a27107123fda824ab352541518）校验 0 错误，并已用 1609
      * 原包的代码指纹复核角色。两个版本共用同一份目标定义，避免出现两份会各自漂移的拷贝。
      */
+    private val APPLE_MUSIC_7_1_0_1635 by lazy {
+        AppleMusicHookProfile(
+            id = "am-7.1.0-1635",
+            versionName = "7.1.0",
+            versionCodes = setOf(1635L),
+            matchVersionName = false,
+            settingsDataCategoryHasNoSimGate = true,
+            hookTargets = verified7101635Targets(),
+        )
+    }
+
+    /**
+     * Original 1635 base.apk SHA-256: 26da68634a863b78ef0d185ae0177369130c7dc72685bf1592cdc23e4f52ae3c.
+     * Descriptors come from the original DEX files and are verified by AppleMusicProfileBinaryTest.
+     */
+    private fun verified7101635Targets(): Map<AppleMusicHookPoint, List<AppleMusicHookTarget>> {
+        val inherited = AppleMusicHookPoint.entries.associateWith(APPLE_MUSIC_7_1_0_1631::targets)
+            .filterValues { it.isNotEmpty() }
+        fun target(point: AppleMusicHookPoint, index: Int = 0) = inherited.getValue(point)[index]
+        fun members(
+            point: AppleMusicHookPoint,
+            index: Int = 0,
+            vararg overrides: Pair<AppleMusicRuntimeMember, String>,
+        ): AppleMusicHookTarget {
+            val base = target(point, index)
+            return base.copy(runtimeMemberNames = base.runtimeMemberNames + overrides.toMap())
+        }
+        fun catalogExecutor(index: Int, className: String, methodName: String? = null): AppleMusicHookTarget {
+            val base = target(AppleMusicHookPoint.MEDIA_API_CATALOG_REQUEST_EXECUTOR, index)
+            return base.copy(
+                className = className,
+                methodName = methodName ?: base.methodName,
+                parameterTypeNames = base.parameterTypeNames?.map { if (it == "fx4") "dx4" else it },
+            )
+        }
+        val browseTemplate = target(AppleMusicHookPoint.BROWSE_COMPOSE_ITEM, 0).copy(
+            parameterTypeNames = listOf(
+                "o3e", "int", "java.util.List", "d09", "boolean", "java.lang.String",
+                "so8", "qo8", "boolean", "m94", "int",
+            ),
+        )
+        val collectionBase = inherited.getValue(AppleMusicHookPoint.COLLECTION_SURFACE_CLASSES)
+        val artistBase = inherited.getValue(AppleMusicHookPoint.ARTIST_SURFACE_CLASSES)
+        return inherited + mapOf(
+            // BaseActivity.onCreate/onRestart and ew0$a.emit read/write cp0.b; snapshot moved to B0.
+            AppleMusicHookPoint.ACTIVITY_THEME_CREATE to listOf(
+                members(
+                    AppleMusicHookPoint.ACTIVITY_THEME_CREATE,
+                    0,
+                    AppleMusicRuntimeMember.ACTIVITY_THEME_MODE_FIELD to "B0",
+                ),
+            ),
+            AppleMusicHookPoint.THEME_MODE_EMIT to listOf(
+                target(AppleMusicHookPoint.THEME_MODE_EMIT).copy(className = "ew0\$a"),
+            ),
+            AppleMusicHookPoint.MEDIA_API_LOCALIZATION to listOf(
+                target(AppleMusicHookPoint.MEDIA_API_LOCALIZATION).copy(className = "brc"),
+            ),
+            AppleMusicHookPoint.CONTENT_HTTP_LOCALIZATION to listOf(
+                target(AppleMusicHookPoint.CONTENT_HTTP_LOCALIZATION).copy(
+                    className = "py4",
+                    parameterTypeNames = listOf("aah"),
+                    returnTypeName = "lzh",
+                ),
+            ),
+            // upc#p requests /v1/catalog/{storefront}/songs/{id}/syllable-lyrics; inc#b (luc CookieJar) parses pd9 -> oy4.
+            AppleMusicHookPoint.LYRICS_NETWORK_REQUEST to listOf(
+                target(AppleMusicHookPoint.LYRICS_NETWORK_REQUEST).copy(
+                    className = "upc",
+                    parameterTypeNames = listOf(
+                        "java.lang.Long", "java.lang.String", "java.lang.String",
+                        "java.lang.String", "java.lang.String", "java.util.Map", "dx4",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.LYRICS_COOKIE_JAR to listOf(
+                target(AppleMusicHookPoint.LYRICS_COOKIE_JAR).copy(
+                    className = "inc",
+                    methodName = "b",
+                    parameterTypeNames = listOf("pd9"),
+                ),
+            ),
+            AppleMusicHookPoint.EPOXY_FINAL_BIND to listOf(
+                target(AppleMusicHookPoint.EPOXY_FINAL_BIND).copy(className = "sf7"),
+            ),
+            AppleMusicHookPoint.LYRICS_WORD_RENDER_ADAPTER to listOf(
+                target(AppleMusicHookPoint.LYRICS_WORD_RENDER_ADAPTER).copy(className = "kka"),
+            ),
+            AppleMusicHookPoint.LYRICS_RECYCLER_ADAPTER to listOf(
+                target(AppleMusicHookPoint.LYRICS_RECYCLER_ADAPTER, 0).copy(className = "kka"),
+                target(AppleMusicHookPoint.LYRICS_RECYCLER_ADAPTER, 1).copy(className = "fvf"),
+            ),
+            AppleMusicHookPoint.LYRICS_TRANSLATION_PREFERENCE to listOf(
+                target(AppleMusicHookPoint.LYRICS_TRANSLATION_PREFERENCE).copy(className = "o7c"),
+            ),
+            AppleMusicHookPoint.LYRICS_PRONUNCIATION_PREFERENCE to listOf(
+                target(AppleMusicHookPoint.LYRICS_PRONUNCIATION_PREFERENCE).copy(className = "o7c"),
+            ),
+            AppleMusicHookPoint.APPLE_SHARED_PREFERENCES_CLASS to listOf(
+                target(AppleMusicHookPoint.APPLE_SHARED_PREFERENCES_CLASS).copy(className = "o7c"),
+            ),
+            // PlayerLyricsViewFragment.e0 is DataBinding yj8 (recycler X), g0 is active adapter gkl, f1 is ViewModel.
+            AppleMusicHookPoint.LYRICS_UI_ON_CREATE_VIEW to listOf(
+                members(
+                    AppleMusicHookPoint.LYRICS_UI_ON_CREATE_VIEW,
+                    0,
+                    AppleMusicRuntimeMember.LYRICS_UI_BINDING_FIELD to "e0",
+                    AppleMusicRuntimeMember.LYRICS_UI_BINDING_RECYCLER_FIELD to "X",
+                    AppleMusicRuntimeMember.LYRICS_UI_ADAPTER_FIELD to "g0",
+                    AppleMusicRuntimeMember.LYRICS_UI_VIEW_MODEL_FIELD to "f1",
+                ).copy(
+                    contract = AllOfContract(
+                        RequireFieldOfType("yj8", fieldName = "e0"),
+                        RequireFieldOfType(
+                            "com.apple.android.music.player.viewmodel.PlayerLyricsViewModel",
+                            fieldName = "f1",
+                        ),
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.PLAYER_LYRICS_AVAILABILITY_CALCULATOR to listOf(
+                target(AppleMusicHookPoint.PLAYER_LYRICS_AVAILABILITY_CALCULATOR).copy(className = "iyf"),
+            ),
+            // layout/constraint_player_media_controls_0 -> or4 (extends nr4: f0=PlaybackItem, X=player_lyrics ImageView).
+            AppleMusicHookPoint.PLAYER_SONG_BINDING_EXECUTE to listOf(
+                members(
+                    AppleMusicHookPoint.PLAYER_SONG_BINDING_EXECUTE,
+                    0,
+                    AppleMusicRuntimeMember.PLAYER_SONG_BINDING_PLAYBACK_ITEM_FIELD to "f0",
+                    AppleMusicRuntimeMember.PLAYER_SONG_BINDING_LYRICS_BUTTON_FIELD to "X",
+                ).copy(className = "or4"),
+            ),
+            AppleMusicHookPoint.COMPOSE_TEXT_LAYOUT to listOf(
+                target(AppleMusicHookPoint.COMPOSE_TEXT_LAYOUT, 0).copy(className = "nfl"),
+                target(AppleMusicHookPoint.COMPOSE_TEXT_LAYOUT, 1).copy(className = "lua"),
+            ),
+            AppleMusicHookPoint.APPLE_TEXT_STYLE_UTILS to listOf(
+                target(AppleMusicHookPoint.APPLE_TEXT_STYLE_UTILS).copy(className = "nqm"),
+            ),
+            // DataBinderMapperImpl maps layout/item_player_action_sheet_0 to r1a (extends xm2).
+            AppleMusicHookPoint.IN_APP_ACTION_SHEET_BINDING to listOf(
+                target(AppleMusicHookPoint.IN_APP_ACTION_SHEET_BINDING).copy(className = "r1a"),
+            ),
+            AppleMusicHookPoint.IN_APP_GLOBAL_METADATA_DISPATCHER to listOf(
+                target(AppleMusicHookPoint.IN_APP_GLOBAL_METADATA_DISPATCHER).copy(
+                    className = "uf8",
+                    parameterTypeNames = listOf("sad"),
+                ),
+            ),
+            AppleMusicHookPoint.IN_APP_NOW_PLAYING_METADATA_LISTENER to listOf(
+                target(AppleMusicHookPoint.IN_APP_NOW_PLAYING_METADATA_LISTENER).copy(
+                    parameterTypeNames = listOf("sad"),
+                ),
+            ),
+            AppleMusicHookPoint.IN_APP_QUEUE_ADAPTER_SUBMIT to listOf(
+                target(AppleMusicHookPoint.IN_APP_QUEUE_ADAPTER_SUBMIT).copy(className = "xke"),
+            ),
+            AppleMusicHookPoint.IN_APP_QUEUE_ADAPTER_BIND to listOf(
+                target(AppleMusicHookPoint.IN_APP_QUEUE_ADAPTER_BIND).copy(className = "xke"),
+            ),
+            AppleMusicHookPoint.SEARCH_RESULTS_MODEL_BOUND to listOf(
+                target(AppleMusicHookPoint.SEARCH_RESULTS_MODEL_BOUND).copy(
+                    parameterTypeNames = listOf("sf7", "af7", "int", "af7"),
+                ),
+            ),
+            AppleMusicHookPoint.SEARCH_CONTROLLER_ADAPTER to listOf(
+                target(AppleMusicHookPoint.SEARCH_CONTROLLER_ADAPTER).copy(
+                    className = "ue7",
+                    returnTypeName = "ve7",
+                ),
+            ),
+            AppleMusicHookPoint.SEARCH_ADAPTER_MODEL to listOf(
+                target(AppleMusicHookPoint.SEARCH_ADAPTER_MODEL).copy(
+                    className = "ux1",
+                    returnTypeName = "af7",
+                ),
+            ),
+            AppleMusicHookPoint.BROWSE_COMPOSE_ITEM to listOf(
+                "my1", "y81", "nuh", "zoi", "zqi", "q4h", "cyj", "fn3",
+                "kk4", "ijf", "yme", "sqg", "e0e", "c6h",
+                "com.apple.android.music.library3.LibraryComposeContentFragment\$k",
+            ).map { className -> browseTemplate.copy(className = className) },
+            AppleMusicHookPoint.BROWSE_COMPOSER_SCOPE to listOf(
+                target(AppleMusicHookPoint.BROWSE_COMPOSER_SCOPE).copy(
+                    className = "m94",
+                    returnTypeName = "oeh",
+                ),
+            ),
+            AppleMusicHookPoint.BROWSE_COMPOSER_USE_SCOPE to listOf(
+                target(AppleMusicHookPoint.BROWSE_COMPOSER_USE_SCOPE).copy(
+                    className = "m94",
+                    parameterTypeNames = listOf("meh"),
+                ),
+            ),
+            AppleMusicHookPoint.BROWSE_SCOPE_INVALIDATE to listOf(
+                target(AppleMusicHookPoint.BROWSE_SCOPE_INVALIDATE).copy(className = "oeh"),
+            ),
+            AppleMusicHookPoint.RADIO_SEARCH_SESSION to listOf(
+                members(
+                    AppleMusicHookPoint.RADIO_SEARCH_SESSION,
+                    0,
+                    AppleMusicRuntimeMember.RADIO_SEARCH_MEDIA_API_CLASS to "klc",
+                    AppleMusicRuntimeMember.RADIO_SEARCH_SCOPE_CLASS to "s15",
+                ),
+            ),
+            AppleMusicHookPoint.RADIO_SEARCH_START to listOf(
+                target(AppleMusicHookPoint.RADIO_SEARCH_START).copy(
+                    parameterTypeNames = listOf(
+                        "java.lang.String",
+                        "gui",
+                        "com.apple.android.music.mediaapi.repository.MediaApiRepository\$CATALOGUE_TYPE",
+                        "java.util.Map",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.RADIO_SEARCH_RESULT to listOf(
+                target(AppleMusicHookPoint.RADIO_SEARCH_RESULT).copy(
+                    parameterTypeNames = listOf(
+                        "com.apple.android.music.mediaapi.repository.MediaApiSearchResultsResponse",
+                        "gui",
+                        "com.apple.android.music.mediaapi.repository.MediaApiRepository\$CATALOGUE_TYPE",
+                        "com.apple.android.music.mediaapi.repository.MediaApiRepository\$SearchSessionType",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.APPLE_PLAYER_UTIL_CLASS to listOf(
+                target(AppleMusicHookPoint.APPLE_PLAYER_UTIL_CLASS).copy(className = "r7d"),
+            ),
+            AppleMusicHookPoint.MEDIA_API_CATALOG_REQUEST_EXECUTOR to listOf(
+                catalogExecutor(0, "gnc"),
+                catalogExecutor(1, "gnc"),
+                catalogExecutor(2, "qwc", methodName = "b"),
+                catalogExecutor(3, "qwc", methodName = "a"),
+                catalogExecutor(4, "gmc"),
+                catalogExecutor(5, "gmc"),
+                catalogExecutor(6, "wwc"),
+            ),
+            AppleMusicHookPoint.MEDIA_API_AMP_HTTP_INTERCEPTOR to listOf(
+                target(AppleMusicHookPoint.MEDIA_API_AMP_HTTP_INTERCEPTOR).copy(
+                    className = "i3c",
+                    parameterTypeNames = listOf("aah"),
+                    returnTypeName = "lzh",
+                ),
+            ),
+            AppleMusicHookPoint.COMPOSE_NEVER_EQUAL_POLICY to listOf(
+                target(AppleMusicHookPoint.COMPOSE_NEVER_EQUAL_POLICY).copy(className = "t54"),
+            ),
+            AppleMusicHookPoint.LIBRARY_EPOXY_BUILD to listOf(
+                target(AppleMusicHookPoint.LIBRARY_EPOXY_BUILD).copy(
+                    parameterTypeNames = listOf(
+                        "fqb", "java.util.List", "java.util.List", "xt1", "lf",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.LIBRARY_COMPOSE_CONTENT to listOf(
+                target(AppleMusicHookPoint.LIBRARY_COMPOSE_CONTENT).copy(
+                    parameterTypeNames = listOf("m94", "int"),
+                ),
+            ),
+            // pj3#d(kzb, m94)wce delegates to pj3#e (zc5#c + kzb.isInitialized + kzb.getValue).
+            AppleMusicHookPoint.COMPOSE_OBSERVE_AS_STATE to listOf(
+                target(AppleMusicHookPoint.COMPOSE_OBSERVE_AS_STATE).copy(
+                    className = "pj3",
+                    methodName = "d",
+                    parameterTypeNames = listOf("kzb", "m94"),
+                    returnTypeName = "wce",
+                ),
+            ),
+            AppleMusicHookPoint.COLLECTION_SURFACE_CLASSES to collectionBase.mapIndexed { index, base ->
+                when (index) {
+                    4 -> base.copy(className = "eo")
+                    6 -> base.copy(className = "hi3")
+                    7 -> base.copy(
+                        className = "ln3",
+                        runtimeMemberNames = base.runtimeMemberNames + mapOf(
+                            AppleMusicRuntimeMember.COLLECTION_PLAYLIST_TITLE_FIELD to "L",
+                            AppleMusicRuntimeMember.COLLECTION_PLAYLIST_SUBTITLE_FIELD to "M",
+                        ),
+                    )
+                    else -> base
+                }
+            },
+            AppleMusicHookPoint.ARTIST_SURFACE_CLASSES to artistBase.mapIndexed { index, base ->
+                when (index) {
+                    4 -> base.copy(
+                        className = "nwk",
+                        runtimeMemberNames = base.runtimeMemberNames + mapOf(
+                            AppleMusicRuntimeMember.ARTIST_MODEL_BIND_METHOD to "a",
+                            AppleMusicRuntimeMember.ARTIST_TOP_SONG_TITLE_FIELD to "K",
+                            AppleMusicRuntimeMember.ARTIST_TOP_SONG_SUBTITLE_FIELD to "M",
+                            AppleMusicRuntimeMember.ARTIST_TOP_SONG_CAPTION_FIELD to "H",
+                        ),
+                    )
+                    5 -> base.copy(
+                        className = "x59",
+                        runtimeMemberNames = base.runtimeMemberNames + mapOf(
+                            AppleMusicRuntimeMember.ARTIST_MODEL_BIND_METHOD to "a",
+                            AppleMusicRuntimeMember.ARTIST_HEADER_TITLE_FIELD to "x",
+                        ),
+                    )
+                    else -> base
+                }
+            },
+            AppleMusicHookPoint.ALBUM_COMPOSE_CONTENT to listOf(
+                target(AppleMusicHookPoint.ALBUM_COMPOSE_CONTENT).copy(
+                    parameterTypeNames = listOf("m94", "int"),
+                ),
+            ),
+            AppleMusicHookPoint.ALBUM_COMPOSE_ROW to listOf(
+                target(AppleMusicHookPoint.ALBUM_COMPOSE_ROW).copy(
+                    className = "ho3",
+                    parameterTypeNames = listOf(
+                        "o3e", "xrl", "dul", "yql", "uuk", "xql", "krl", "int",
+                        "boolean", "ysl", "zsl", "co8", "qo8", "qo8", "m94", "int",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.ARTIST_COMPOSE_CONTENT to listOf(
+                target(AppleMusicHookPoint.ARTIST_COMPOSE_CONTENT).copy(
+                    parameterTypeNames = listOf("m94", "int"),
+                ),
+            ),
+            AppleMusicHookPoint.LISTEN_NOW_MODEL_BUILDER to listOf(
+                target(AppleMusicHookPoint.LISTEN_NOW_MODEL_BUILDER).copy(
+                    parameterTypeNames = listOf(
+                        "com.apple.android.music.listennow.ListenNowEpoxyController",
+                        "com.apple.android.music.mediaapi.models.Recommendation",
+                        "enm",
+                        "com.apple.android.music.mediaapi.models.MediaEntity",
+                        "java.util.List",
+                    ),
+                    returnTypeName = "hd5",
+                ),
+            ),
+            AppleMusicHookPoint.LISTEN_NOW_MODEL to listOf(
+                target(AppleMusicHookPoint.LISTEN_NOW_MODEL).copy(
+                    className = "zwk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "O",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "P",
+                    ),
+                    contract = RequireFieldOfType(
+                        "com.apple.android.music.listennow.ListenNowEpoxyController\$r0",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.LISTEN_NOW_ARTWORK_RESOLVER to listOf(
+                target(AppleMusicHookPoint.LISTEN_NOW_ARTWORK_RESOLVER).copy(className = "o9c"),
+            ),
+            // 1635 主页非 MusicCoverShelf 卡片模型（PowerSwoosh pfg/qfg、CircleCover ywk、Concerts bxk、SuperHero crk）
+            AppleMusicHookPoint.LISTEN_NOW_EXTRA_MODELS to listOf(
+                AppleMusicHookTarget(
+                    className = "pfg",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "Q",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "R",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_EXPLANATION_FIELD to "H",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "S",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "qfg",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "M",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "N",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_EXPLANATION_FIELD to "y",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "O",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "ywk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "M",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "N",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE2_FIELD to "O",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "bxk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_TITLE_FIELD to "M",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_SUBTITLE_FIELD to "N",
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_DESCRIPTION_FIELD to "O",
+                    ),
+                ),
+                AppleMusicHookTarget(
+                    className = "crk",
+                    runtimeMemberNames = mapOf(
+                        AppleMusicRuntimeMember.LISTEN_NOW_MODEL_NOTES_FIELD to "K",
+                    ),
+                ),
+            ),
+            AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL to listOf(
+                target(AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL, 0).copy(className = "pme"),
+                target(AppleMusicHookPoint.LISTEN_NOW_SECTION_HEADER_MODEL, 1).copy(
+                    className = "pme",
+                    parameterTypeNames = listOf("af7", "androidx.databinding.ViewDataBinding"),
+                ),
+            ),
+            AppleMusicHookPoint.LYRICS_SHARE_DESTINATION_LIST to listOf(
+                members(
+                    AppleMusicHookPoint.LYRICS_SHARE_DESTINATION_LIST,
+                    0,
+                    AppleMusicRuntimeMember.LYRICS_SHARE_DESTINATION_ITEM_CLASS to "lcj\$a",
+                ).copy(className = "lcj"),
+            ),
+            AppleMusicHookPoint.LYRICS_SHARE_DESTINATION_ICON to listOf(
+                target(AppleMusicHookPoint.LYRICS_SHARE_DESTINATION_ICON).copy(className = "lcj\$a"),
+            ),
+            AppleMusicHookPoint.LYRICS_SHARE_PROGRESS_CREATE to listOf(
+                target(AppleMusicHookPoint.LYRICS_SHARE_PROGRESS_CREATE).copy(className = "urg"),
+            ),
+            AppleMusicHookPoint.LYRICS_SHARE_PROGRESS_CREATE_VIEW to listOf(
+                target(AppleMusicHookPoint.LYRICS_SHARE_PROGRESS_CREATE_VIEW).copy(className = "urg"),
+            ),
+            AppleMusicHookPoint.LYRICS_SHARE_RENDERED_IMAGE to listOf(
+                members(
+                    AppleMusicHookPoint.LYRICS_SHARE_RENDERED_IMAGE,
+                    0,
+                    AppleMusicRuntimeMember.LYRICS_SHARE_RESULT_CLASS to "w4f",
+                ).copy(className = "eqm"),
+            ),
+        )
+    }
+
     private val APPLE_MUSIC_7_1_0_1631 by lazy {
         AppleMusicHookProfile(
             id = "am-7.1.0-beta-1631",
@@ -4651,6 +5076,7 @@ internal object AppleMusicHookProfiles {
 
     /** 新版本档案必须放在前面，未知版本回退时优先尝试较新的目标。 */
     private val KNOWN_PROFILES = listOf(
+        APPLE_MUSIC_7_1_0_1635,
         APPLE_MUSIC_7_1_0_1631,
         APPLE_MUSIC_7_1_0_1629,
         APPLE_MUSIC_7_0_3_1626,
@@ -5857,54 +6283,62 @@ internal object AppleMusicHookProfiles {
         // Preserve the OLD compatibility pool within 6.5.0-6.5.2 (650 intentionally
         // borrows some 651 groups). Unknown APKs still try newest-first.
         val compatible = when (known) {
-            null, APPLE_MUSIC_7_1_0_1631 -> KNOWN_PROFILES
-            APPLE_MUSIC_7_1_0_1629 -> KNOWN_PROFILES.filterNot { it === APPLE_MUSIC_7_1_0_1631 }
+            null, APPLE_MUSIC_7_1_0_1635 -> KNOWN_PROFILES
+            APPLE_MUSIC_7_1_0_1631 -> KNOWN_PROFILES.filterNot { it === APPLE_MUSIC_7_1_0_1635 }
+            APPLE_MUSIC_7_1_0_1629 -> KNOWN_PROFILES.filterNot {
+                it === APPLE_MUSIC_7_1_0_1631 || it === APPLE_MUSIC_7_1_0_1635
+            }
             APPLE_MUSIC_7_0_3_1626 -> KNOWN_PROFILES.filterNot {
-                it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631
+                it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631 ||
+                    it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_2_1624 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_3_1626 || it === APPLE_MUSIC_7_1_0_1629 ||
-                    it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1631 || it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_1_1622 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_2_1624 || it === APPLE_MUSIC_7_0_3_1626 ||
-                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631 ||
+                    it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_0_1614 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_1_1622 || it === APPLE_MUSIC_7_0_2_1624 ||
                     it === APPLE_MUSIC_7_0_3_1626 || it === APPLE_MUSIC_7_1_0_1629 ||
-                    it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1631 || it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_0_1613 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_0_1614 || it === APPLE_MUSIC_7_0_1_1622 ||
                     it === APPLE_MUSIC_7_0_2_1624 || it === APPLE_MUSIC_7_0_3_1626 ||
-                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631 ||
+                    it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_0_1611 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_0_1613 || it === APPLE_MUSIC_7_0_0_1614 ||
                     it === APPLE_MUSIC_7_0_1_1622 || it === APPLE_MUSIC_7_0_2_1624 ||
                     it === APPLE_MUSIC_7_0_3_1626 || it === APPLE_MUSIC_7_1_0_1629 ||
-                    it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1631 || it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_0_1609 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_0_1611 || it === APPLE_MUSIC_7_0_0_1613 ||
                     it === APPLE_MUSIC_7_0_0_1614 || it === APPLE_MUSIC_7_0_1_1622 ||
                     it === APPLE_MUSIC_7_0_2_1624 || it === APPLE_MUSIC_7_0_3_1626 ||
-                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631 ||
+                    it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_0_1607 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_0_1609 || it === APPLE_MUSIC_7_0_0_1611 ||
                     it === APPLE_MUSIC_7_0_0_1613 || it === APPLE_MUSIC_7_0_0_1614 ||
                     it === APPLE_MUSIC_7_0_1_1622 || it === APPLE_MUSIC_7_0_2_1624 ||
                     it === APPLE_MUSIC_7_0_3_1626 || it === APPLE_MUSIC_7_1_0_1629 ||
-                    it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1631 || it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_7_0_0 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_0_1607 || it === APPLE_MUSIC_7_0_0_1609 ||
                     it === APPLE_MUSIC_7_0_0_1611 || it === APPLE_MUSIC_7_0_0_1613 ||
                     it === APPLE_MUSIC_7_0_0_1614 || it === APPLE_MUSIC_7_0_1_1622 ||
                     it === APPLE_MUSIC_7_0_2_1624 || it === APPLE_MUSIC_7_0_3_1626 ||
-                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631 ||
+                    it === APPLE_MUSIC_7_1_0_1635
             }
             APPLE_MUSIC_6_5_3 -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_7_0_0 || it === APPLE_MUSIC_7_0_0_1607 ||
@@ -5912,7 +6346,7 @@ internal object AppleMusicHookProfiles {
                     it === APPLE_MUSIC_7_0_0_1613 || it === APPLE_MUSIC_7_0_0_1614 ||
                     it === APPLE_MUSIC_7_0_1_1622 || it === APPLE_MUSIC_7_0_2_1624 ||
                     it === APPLE_MUSIC_7_0_3_1626 || it === APPLE_MUSIC_7_1_0_1629 ||
-                    it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1631 || it === APPLE_MUSIC_7_1_0_1635
             }
             else -> KNOWN_PROFILES.filterNot {
                 it === APPLE_MUSIC_6_5_3 || it === APPLE_MUSIC_7_0_0 ||
@@ -5920,7 +6354,8 @@ internal object AppleMusicHookProfiles {
                     it === APPLE_MUSIC_7_0_0_1611 || it === APPLE_MUSIC_7_0_0_1613 ||
                     it === APPLE_MUSIC_7_0_0_1614 || it === APPLE_MUSIC_7_0_1_1622 ||
                     it === APPLE_MUSIC_7_0_2_1624 || it === APPLE_MUSIC_7_0_3_1626 ||
-                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631
+                    it === APPLE_MUSIC_7_1_0_1629 || it === APPLE_MUSIC_7_1_0_1631 ||
+                    it === APPLE_MUSIC_7_1_0_1635
             }
         }
         return (exact + compatible.flatMap { profile -> profile.targets(hookPoint) })

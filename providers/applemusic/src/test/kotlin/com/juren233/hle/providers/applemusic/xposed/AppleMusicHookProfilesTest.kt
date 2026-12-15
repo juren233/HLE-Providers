@@ -619,14 +619,14 @@ class AppleMusicHookProfilesTest {
         val version = AppleMusicVersion("7.0.0-beta", 1608L)
 
         assertEquals(
-            listOf("zf7", "bf7", "com.airbnb.epoxy.J", "com.airbnb.epoxy.K"),
+            listOf("sf7", "zf7", "bf7", "com.airbnb.epoxy.J", "com.airbnb.epoxy.K"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.EPOXY_FINAL_BIND,
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("orc", "hqc", "w9.Q", "u8.E", "s8.F", "s8.E"),
+            listOf("brc", "orc", "hqc", "w9.Q", "u8.E", "s8.F", "s8.E"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.MEDIA_API_LOCALIZATION,
@@ -634,6 +634,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "nqm",
                 "dqm",
                 "oom",
                 "com.apple.android.music.utils.i1",
@@ -652,14 +653,14 @@ class AppleMusicHookProfilesTest {
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("o1a", "n0a", "q8.q7", "q8.r7", "q8.t7", "n7.h8", "l7.f8", "l7.e8"),
+            listOf("r1a", "o1a", "n0a", "q8.q7", "q8.r7", "q8.t7", "n7.h8", "l7.f8", "l7.e8"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.IN_APP_ACTION_SHEET_BINDING,
             ).map(AppleMusicHookTarget::className).distinct(),
         )
         assertEquals(
-            listOf("zke", "ake", "z0.v0", "z0.w0", "z0.r0", "z0.t0", "z0.p0", "z0.s0"),
+            listOf("t54", "zke", "ake", "z0.v0", "z0.w0", "z0.r0", "z0.t0", "z0.p0", "z0.s0"),
             AppleMusicHookProfiles.candidates(
                 version,
                 AppleMusicHookPoint.COMPOSE_NEVER_EQUAL_POLICY,
@@ -667,6 +668,8 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "kka",
+                "fvf",
                 "ika",
                 "tvf",
                 "hja",
@@ -689,7 +692,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
-                "rel", "rua", "zdl", "hta", "A1.D", "A1.q", "A1.E", "A1.r", "A1.F",
+                "nfl", "lua", "rel", "rua", "zdl", "hta", "A1.D", "A1.q", "A1.E", "A1.r", "A1.F",
                 "z1.x", "z1.m", "z1.q", "z1.i", "z1.k", "z1.s", "z1.l", "z1.t",
             ),
             AppleMusicHookProfiles.candidates(
@@ -706,6 +709,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "o9c",
                 "gac",
                 "f9c",
                 "com.apple.android.music.common.N",
@@ -722,6 +726,7 @@ class AppleMusicHookProfilesTest {
         )
         assertEquals(
             listOf(
+                "uf8",
                 "cg8",
                 "re8",
                 "com.apple.android.music.player.e",
