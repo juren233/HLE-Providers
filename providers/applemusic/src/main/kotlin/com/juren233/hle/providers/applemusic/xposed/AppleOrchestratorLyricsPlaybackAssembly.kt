@@ -70,6 +70,10 @@ import com.juren233.hle.providers.applemusic.xposed.hooks.AppleFrameworkMetadata
 import com.juren233.hle.providers.applemusic.xposed.hooks.ApplePlaybackHooks
 import com.juren233.hle.providers.applemusic.xposed.hooks.FunctionalAppleMusicHookModule
 import com.juren233.hle.providers.applemusic.xposed.lyrics.AppleOnlineSourceMenuHooks
+import com.juren233.hle.providers.applemusic.xposed.metadata.AppleAnimatedArtworkCatalogBackend
+import com.juren233.hle.providers.applemusic.xposed.metadata.AppleAnimatedArtworkCoordinator
+import com.juren233.hle.providers.applemusic.xposed.metadata.AppleEditorialVideoSelector
+import com.juren233.hle.providers.applemusic.xposed.metadata.CatalogEditorialVideoExtraction
 import com.juren233.hle.providers.applemusic.xposed.internal.ThreadLocalReentryGuard
 import com.juren233.hle.providers.applemusic.xposed.internal.ThreadLocalStack
 import com.juren233.hle.providers.applemusic.xposed.internal.WeakIdentityMap
@@ -131,6 +135,8 @@ internal class AppleOrchestratorLyricsPlaybackAssembly(
         private set
     internal lateinit var lyricRequester: LyricRequester
         private set
+    internal lateinit var animatedArtworkCoordinator: AppleAnimatedArtworkCoordinator
+        private set
     private var networkAutoSkipPreferenceListener:
         SharedPreferences.OnSharedPreferenceChangeListener? = null
 
@@ -148,6 +154,88 @@ internal class AppleOrchestratorLyricsPlaybackAssembly(
                 lyricsHooks.refreshAppleLyricsSupplementPresentation(syncDisplayFlags = true)
             }
         }
+        animatedArtworkCoordinator = AppleAnimatedArtworkCoordinator(
+            backend = object : AppleAnimatedArtworkCatalogBackend {
+                override fun querySongEditorialVideos(
+                    songId: String,
+                    onResult: (CatalogEditorialVideoExtraction?) -> Unit,
+                ) {
+                    val catalogTarget = runtime.hookResolver.resolveClass(
+                        AppleMusicHookPoint.MEDIA_API_REPOSITORY_HOLDER_CLASS,
+                    ).target
+                    val queryParams = linkedMapOf(
+                        "ids" to songId,
+                        "platform" to "android",
+                        "include[songs]" to "albums",
+                        "fields[albums]" to "editorialVideo",
+                        "fields[songs]" to "editorialVideo",
+                    )
+                    catalogLanguage.internalCatalogResolver.queryResponse(
+                        storefront = null,
+                        language = null,
+                        description = "standby_animated_artwork:$songId",
+                        path = "songs",
+                        queryParams = queryParams,
+                    ) { response ->
+                        val extracted = AppleEditorialVideoSelector.extractFromCatalogResponse(
+                            response = response,
+                            targetSongId = songId,
+                            responseDataMethodName = catalogTarget.runtimeMemberNameOrNull(
+                                AppleMusicRuntimeMember.CATALOG_RESPONSE_DATA_METHOD,
+                            ) ?: "getData",
+                            entityIdMethodName = catalogTarget.runtimeMemberNameOrNull(
+                                AppleMusicRuntimeMember.CATALOG_ENTITY_ID_METHOD,
+                            ) ?: "getId",
+                            entityRelationshipsMethodName = catalogTarget.runtimeMemberNameOrNull(
+                                AppleMusicRuntimeMember.CATALOG_ENTITY_RELATIONSHIPS_METHOD,
+                            ) ?: "getRelationships",
+                            relationshipEntitiesMethodName = catalogTarget.runtimeMemberNameOrNull(
+                                AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_ENTITIES_METHOD,
+                            ) ?: "getEntities",
+                            entityEditorialVideosMethodName = catalogTarget.runtimeMemberNameOrNull(
+                                AppleMusicRuntimeMember.CATALOG_ENTITY_EDITORIAL_VIDEOS_METHOD,
+                            ) ?: "getEditorialVideos",
+                        )
+                        onResult(extracted)
+                    }
+                }
+            },
+            sendControlFrame = PlaybackManager::sendControlFrame,
+            isEnabled = {
+                val prefs = catalogLanguage.contentUiLanguagePrefs
+                val style = prefs?.getInt(
+                    AppleMusicPreferenceKeys.KEY_HOOK_LOCK_SCREEN_AOD_STYLE,
+                    AppleMusicPreferenceKeys.DEFAULT_HOOK_LOCK_SCREEN_AOD_STYLE,
+                ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_LOCK_SCREEN_AOD_STYLE
+                val animatedCoverMode = prefs?.getInt(
+                    AppleMusicPreferenceKeys.KEY_HOOK_LOCK_SCREEN_AOD_STANDBY_ANIMATED_COVER,
+                    AppleMusicPreferenceKeys.DEFAULT_HOOK_LOCK_SCREEN_AOD_STANDBY_ANIMATED_COVER,
+                ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_LOCK_SCREEN_AOD_STANDBY_ANIMATED_COVER
+                style == AppleMusicPreferenceKeys.LOCK_SCREEN_AOD_STYLE_STANDBY &&
+                    animatedCoverMode != AppleMusicPreferenceKeys.AOD_STANDBY_ANIMATED_COVER_OFF
+            },
+            editorialVideosMethodName = {
+                runtime.hookResolver.resolveClass(
+                    AppleMusicHookPoint.LOCAL_MEDIA_PLAYER_CONTROLLER_STATE,
+                ).target.runtimeMemberNameOrNull(
+                    AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_EDITORIAL_VIDEOS_METHOD,
+                ) ?: "getEditorialVideos"
+            },
+            albumIdMethodName = {
+                runtime.hookResolver.resolveClass(
+                    AppleMusicHookPoint.LOCAL_MEDIA_PLAYER_CONTROLLER_STATE,
+                ).target.runtimeMemberNameOrNull(
+                    AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_ALBUM_SUBSCRIPTION_STORE_ID_METHOD,
+                ) ?: "getAlbumSubscriptionStoreId"
+            },
+            playbackStoreIdMethodName = {
+                runtime.hookResolver.resolveClass(
+                    AppleMusicHookPoint.LOCAL_MEDIA_PLAYER_CONTROLLER_STATE,
+                ).target.runtimeMemberNameOrNull(
+                    AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_PLAYBACK_STORE_ID_METHOD,
+                ) ?: "getPlaybackStoreId"
+            },
+        )
         playbackMetadataCoordinator = ApplePlaybackMetadataCoordinator(
             hookResolver = runtime.hookResolver,
             catalogResolver = catalogLanguage.internalCatalogResolver,
@@ -190,6 +278,14 @@ internal class AppleOrchestratorLyricsPlaybackAssembly(
                             queueId = queueId,
                         )
                     }
+                },
+                onCurrentPlaybackTrackForArtworkFn = { mediaId, title, artist, playbackItem ->
+                    animatedArtworkCoordinator.onPlaybackItemChanged(
+                        songId = mediaId,
+                        title = title,
+                        artist = artist,
+                        playbackItem = playbackItem,
+                    )
                 },
                 effectiveMetadataAliasFn = { mediaId ->
                     if (AppleMusicOptimizationGate.isEnabled()) {

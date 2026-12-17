@@ -22,6 +22,9 @@ internal fun AppleMusicProviderOrchestrator.initializeContentUiLanguage() {
     // 入口门控与各功能共享同一份远程偏好，入口状态变化后功能 Hook 立即让位/恢复。
     AppleMusicOptimizationGate.attach(prefs)
     catalogLanguage.attachPreferences(prefs)
+    inAppMetadata.frameworkMetadataHooks.onMediaMetadataObserved = { metadata ->
+        lyricsPlayback.animatedArtworkCoordinator.onMediaMetadataObserved(metadata)
+    }
     AppleLyricTextTransform.initialize(application) {
         lyricsPlayback.lyricsHooks.isSimplifyTraditionalLyricsEnabled()
     }
@@ -97,6 +100,10 @@ internal fun AppleMusicProviderOrchestrator.initializeContentUiLanguage() {
                 lyricsPlayback.missingLyricsHooks.onPreferenceChanged()
             AppleMusicPreferenceKeys.KEY_HOOK_ENABLE_AOD_LYRICS -> {
                 lyricsPlayback.playbackHooks.onAodPreferenceChanged()
+            }
+            AppleMusicPreferenceKeys.KEY_HOOK_LOCK_SCREEN_AOD_STYLE,
+            AppleMusicPreferenceKeys.KEY_HOOK_LOCK_SCREEN_AOD_STANDBY_ANIMATED_COVER -> {
+                lyricsPlayback.animatedArtworkCoordinator.onPreferenceChanged()
             }
             else -> {
                 if (com.juren233.hyperlyricsenhanced.online.OnlineTranslationSourcePreferences.isSourcePreference(key)) {

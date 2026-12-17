@@ -927,6 +927,12 @@ class AppleMusicHookProfilesTest {
                     "getSubscriptionStoreId",
                 AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_PERSISTENT_ID_METHOD to
                     "getPersistentId",
+                AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_ALBUM_SUBSCRIPTION_STORE_ID_METHOD to
+                    "getAlbumSubscriptionStoreId",
+                AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_PLAYBACK_STORE_ID_METHOD to
+                    "getPlaybackStoreId",
+                AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_EDITORIAL_VIDEOS_METHOD to
+                    "getEditorialVideos",
             ),
             controller.runtimeMemberNames,
         )
@@ -1122,6 +1128,8 @@ class AppleMusicHookProfilesTest {
                 AppleMusicRuntimeMember.CATALOG_ENTITY_RELATIONSHIPS_METHOD to "getRelationships",
                 AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_ENTITIES_METHOD to "getEntities",
                 AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_DATA_METHOD to "getData",
+                AppleMusicRuntimeMember.CATALOG_ENTITY_EDITORIAL_VIDEOS_METHOD to
+                    "getEditorialVideos",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ISRC_METHOD to "getIsrc",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAMES_METHOD to "getGenreNames",
                 AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAME_METHOD to "getGenreName",

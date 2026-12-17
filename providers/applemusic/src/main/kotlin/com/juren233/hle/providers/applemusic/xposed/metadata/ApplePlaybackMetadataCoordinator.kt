@@ -25,6 +25,13 @@ internal interface ApplePlaybackMetadataCoordinatorHost {
 
     fun onCurrentPlaybackItem(mediaId: String, playbackItem: Any, queueId: Long)
 
+    fun onCurrentPlaybackTrackForArtwork(
+        mediaId: String,
+        title: String?,
+        artist: String?,
+        playbackItem: Any,
+    ) {}
+
     fun effectiveMetadataAlias(mediaId: String): Alias?
 
     fun applyPlaybackMetadataOverride(
@@ -199,6 +206,12 @@ internal class ApplePlaybackMetadataCoordinator(
                     currentRefresh = PlaybackMetadataRefresh(mediaId, callback)
                 }
                 PlaybackManager.onSongChanged(publishedMetadata.id)
+                host.onCurrentPlaybackTrackForArtwork(
+                    mediaId = publishedMetadata.id,
+                    title = publishedMetadata.title,
+                    artist = publishedMetadata.artist,
+                    playbackItem = mediaItem,
+                )
                 if (AppleProviderEnvironment.diagnosticsEnabled) host.logMetadataIdentity(
                     event = "queue_current_published",
                     details = "trigger=$source, previousId=$previousCurrentId, " +
@@ -552,6 +565,7 @@ internal class DefaultApplePlaybackMetadataCoordinatorHost(
     private val ensureContentItemMetadataHooksFn: (Class<*>) -> Unit,
     private val setMetadataPlaybackMediaIdFn: (String) -> Unit,
     private val onCurrentPlaybackItemFn: (String, Any, Long) -> Unit,
+    private val onCurrentPlaybackTrackForArtworkFn: (String, String?, String?, Any) -> Unit = { _, _, _, _ -> },
     private val effectiveMetadataAliasFn: (String) -> Alias?,
     private val applyPlaybackMetadataOverrideFn: (
         String, Alias, Boolean, Boolean, Boolean,
@@ -582,6 +596,15 @@ internal class DefaultApplePlaybackMetadataCoordinatorHost(
 
     override fun onCurrentPlaybackItem(mediaId: String, playbackItem: Any, queueId: Long) {
         onCurrentPlaybackItemFn(mediaId, playbackItem, queueId)
+    }
+
+    override fun onCurrentPlaybackTrackForArtwork(
+        mediaId: String,
+        title: String?,
+        artist: String?,
+        playbackItem: Any,
+    ) {
+        onCurrentPlaybackTrackForArtworkFn(mediaId, title, artist, playbackItem)
     }
 
     override fun effectiveMetadataAlias(mediaId: String): Alias? =

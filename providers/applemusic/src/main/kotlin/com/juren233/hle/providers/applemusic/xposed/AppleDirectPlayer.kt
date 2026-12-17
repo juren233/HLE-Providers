@@ -71,6 +71,8 @@ internal class AppleDirectPlayer(
     @Volatile
     private var latestSongPayload: ByteArray? = null
     @Volatile
+    private var latestAnimatedArtworkFrame: String? = null
+    @Volatile
     private var registered = false
 
     private val translationReceiver = object : IAppleMusicTranslationReceiver.Stub() {
@@ -303,6 +305,9 @@ internal class AppleDirectPlayer(
                 "bytes=${payload.size} success=$replayed"
             }
         }
+        latestAnimatedArtworkFrame?.let { frame ->
+            send { target -> target.onReceiveText(frame) }
+        }
     }
 
     override val isActive: Boolean
@@ -329,7 +334,12 @@ internal class AppleDirectPlayer(
 
     override fun setPositionUpdateInterval(interval: Int): Boolean = true
 
-    override fun sendText(text: String?): Boolean = send(reconnectIfMissing = true) { it.onReceiveText(text) }
+    override fun sendText(text: String?): Boolean {
+        if (OfficialProviderAnimatedArtworkSupport.isAnimatedArtworkFrame(text)) {
+            latestAnimatedArtworkFrame = text
+        }
+        return send(reconnectIfMissing = true) { it.onReceiveText(text) }
+    }
 
     override fun setDisplayTranslation(displayTranslation: Boolean): Boolean =
         send(reconnectIfMissing = true) { it.onDisplayTranslationChanged(displayTranslation) }

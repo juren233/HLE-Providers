@@ -47,6 +47,8 @@ internal class AppleFrameworkMetadataHooks(
     private var currentMediaQueueRefresh: FrameworkMediaQueueRefresh? = null
     private val mediaQueueRefreshInProgress = AtomicBoolean(false)
     private val mediaLaunchHooks = AppleMediaLaunchHooks(runtime, ::shouldOpenFullPlayerFromMediaNotification)
+    @Volatile
+    var onMediaMetadataObserved: ((MediaMetadata) -> Unit)? = null
 
     fun installMediaSessionMetadata() {
         runCatching {
@@ -57,6 +59,7 @@ internal class AppleFrameworkMetadataHooks(
             runtime.hookRegistrar.installArgumentRewriteHook(method) { chain ->
                 val metadata = chain.args.firstOrNull() as? MediaMetadata
                     ?: return@installArgumentRewriteHook null
+                runCatching { onMediaMetadataObserved?.invoke(metadata) }
                 val session = chain.thisObject as? MediaSession
                     ?: return@installArgumentRewriteHook null
                 val identityBefore = if (AppleProviderEnvironment.diagnosticsEnabled) activePlaybackIdentity() else null

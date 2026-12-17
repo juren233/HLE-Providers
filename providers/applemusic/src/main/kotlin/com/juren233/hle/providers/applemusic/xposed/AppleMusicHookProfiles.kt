@@ -243,6 +243,9 @@ internal enum class AppleMusicRuntimeMember {
     PLAYBACK_MEDIA_ITEM_DURATION_METHOD,
     PLAYBACK_MEDIA_ITEM_SUBSCRIPTION_STORE_ID_METHOD,
     PLAYBACK_MEDIA_ITEM_PERSISTENT_ID_METHOD,
+    PLAYBACK_MEDIA_ITEM_ALBUM_SUBSCRIPTION_STORE_ID_METHOD,
+    PLAYBACK_MEDIA_ITEM_PLAYBACK_STORE_ID_METHOD,
+    PLAYBACK_MEDIA_ITEM_EDITORIAL_VIDEOS_METHOD,
     APPLE_SONG_SET_ID_METHOD,
     APPLE_SONG_SET_QUEUE_ID_METHOD,
     APPLE_SONG_SET_HAS_LYRICS_METHOD,
@@ -445,6 +448,7 @@ internal enum class AppleMusicRuntimeMember {
     CATALOG_ENTITY_RELATIONSHIPS_METHOD,
     CATALOG_RELATIONSHIP_ENTITIES_METHOD,
     CATALOG_RELATIONSHIP_DATA_METHOD,
+    CATALOG_ENTITY_EDITORIAL_VIDEOS_METHOD,
     CATALOG_ATTRIBUTES_ISRC_METHOD,
     CATALOG_ATTRIBUTES_GENRE_NAMES_METHOD,
     CATALOG_ATTRIBUTES_GENRE_NAME_METHOD,
@@ -5336,6 +5340,8 @@ internal object AppleMusicHookProfiles {
                     AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_ENTITIES_METHOD to
                         "getEntities",
                     AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_DATA_METHOD to "getData",
+                    AppleMusicRuntimeMember.CATALOG_ENTITY_EDITORIAL_VIDEOS_METHOD to
+                        "getEditorialVideos",
                     AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_ISRC_METHOD to "getIsrc",
                     AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAMES_METHOD to
                         "getGenreNames",
@@ -5702,6 +5708,12 @@ internal object AppleMusicHookProfiles {
                 "getSubscriptionStoreId",
             AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_PERSISTENT_ID_METHOD to
                 "getPersistentId",
+            AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_ALBUM_SUBSCRIPTION_STORE_ID_METHOD to
+                "getAlbumSubscriptionStoreId",
+            AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_PLAYBACK_STORE_ID_METHOD to
+                "getPlaybackStoreId",
+            AppleMusicRuntimeMember.PLAYBACK_MEDIA_ITEM_EDITORIAL_VIDEOS_METHOD to
+                "getEditorialVideos",
         ),
     )
 

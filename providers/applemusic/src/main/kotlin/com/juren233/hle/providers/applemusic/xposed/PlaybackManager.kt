@@ -30,14 +30,17 @@ object PlaybackManager {
     private var lastDisplayDiagnosticSignature: String? = null
     private var lastPublishedSong: Song? = null
     private var lastPublishedDisplayTranslation: Boolean? = null
+    @Volatile
+    private var pendingControlFrame: String? = null
 
+    @Synchronized
     internal fun init(
         remotePlayer: RemotePlayer,
         requester: LyricRequester,
         hookResolver: AppleMusicHookResolver,
         onMissingLyricsSupplementBuilt: (Song) -> Unit,
-        hasKnownNativeLyrics: (String) -> Boolean,
-        isSupplementRevoked: (String) -> Boolean,
+        hasKnownNativeLyrics: ((String) -> Boolean),
+        isSupplementRevoked: ((String) -> Boolean),
     ) {
         this.player = remotePlayer
         this.lyricRequester = requester
@@ -45,6 +48,27 @@ object PlaybackManager {
         this.onMissingLyricsSupplementBuilt = onMissingLyricsSupplementBuilt
         this.hasKnownNativeLyrics = hasKnownNativeLyrics
         this.isSupplementRevoked = isSupplementRevoked
+        pendingControlFrame?.let { frame ->
+            if (remotePlayer.sendText(frame)) {
+                pendingControlFrame = null
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun sendControlFrame(frame: String): Boolean {
+        val target = player
+        if (target == null) {
+            pendingControlFrame = frame
+            return false
+        }
+        val sent = target.sendText(frame)
+        if (!sent) {
+            pendingControlFrame = frame
+        } else if (pendingControlFrame == frame) {
+            pendingControlFrame = null
+        }
+        return sent
     }
 
     /**
