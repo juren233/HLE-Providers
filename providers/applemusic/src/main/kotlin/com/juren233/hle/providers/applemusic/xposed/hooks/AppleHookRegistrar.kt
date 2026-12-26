@@ -162,27 +162,39 @@ internal class AppleHookInstallCost {
         entries[moduleId]?.let { Entry(it.hookNs, it.logNs, it.hooks) } ?: Entry()
 }
 
-/** 记录 `proceed` 执行原方法的耗时，供 [AppleMainThreadCost] 扣除。 */
-private class TimedChain(
+/**
+ * 包装 [OfficialProviderCall]：记录 `proceed` 执行原方法的耗时（供 [AppleMainThreadCost] 扣除），
+ * 同时记录是否由 `proceed` 自身抛错，避免把目标 App 原方法异常误判为 DexKit Hook 失效。
+ */
+private class TracedCall(
     private val delegate: OfficialProviderCall,
-    private val token: Any,
+    private val token: Any?,
 ) : OfficialProviderCall by delegate {
-    override fun proceed(): Any? = timed { delegate.proceed() }
+    var originalFailure: Throwable? = null
+        private set
 
-    override fun proceed(args: Array<out Any?>): Any? = timed { delegate.proceed(args) }
+    override fun proceed(): Any? = traced { delegate.proceed() }
 
-    override fun proceedWith(thisObject: Any): Any? = timed { delegate.proceedWith(thisObject) }
+    override fun proceed(args: Array<out Any?>): Any? = traced { delegate.proceed(args) }
+
+    override fun proceedWith(thisObject: Any): Any? = traced { delegate.proceedWith(thisObject) }
 
     override fun proceedWith(thisObject: Any, args: Array<out Any?>): Any? =
-        timed { delegate.proceedWith(thisObject, args) }
+        traced { delegate.proceedWith(thisObject, args) }
 
-    private inline fun timed(block: () -> Any?): Any? {
-        AppleMainThreadCost.proceedStarted(token)
-        val startNs = System.nanoTime()
-        try {
-            return block()
+    private inline fun traced(block: () -> Any?): Any? {
+        val currentToken = token
+        if (currentToken != null) AppleMainThreadCost.proceedStarted(currentToken)
+        val startNs = if (currentToken != null) System.nanoTime() else 0L
+        return try {
+            block().also { originalFailure = null }
+        } catch (error: Throwable) {
+            originalFailure = error
+            throw error
         } finally {
-            AppleMainThreadCost.proceedFinished(token, System.nanoTime() - startNs)
+            if (currentToken != null) {
+                AppleMainThreadCost.proceedFinished(currentToken, System.nanoTime() - startNs)
+            }
         }
     }
 }
@@ -190,6 +202,8 @@ private class TimedChain(
 internal class AppleHookCallbackTracer(
     private val withModule: (String, () -> Any?) -> Any?,
     private val onFirstCallback: (String, Executable) -> Unit,
+    private val onValidation: (Executable, Boolean, String?) -> Unit =
+        AppleMusicDexKitWatchdog::validation,
 ) {
     private val firstCallbackTargets = ConcurrentHashMap.newKeySet<Pair<String, Executable>>()
 
@@ -198,15 +212,15 @@ internal class AppleHookCallbackTracer(
         executable: Executable,
         delegate: OfficialProviderInterceptor,
     ): OfficialProviderInterceptor = object : OfficialProviderInterceptor {
-        override fun intercept(chain: OfficialProviderCall): Any? = withModule(moduleId) {
+        override fun intercept(call: OfficialProviderCall): Any? = withModule(moduleId) {
             AppleMusicDexKitWatchdog.callback(executable)
             if (firstCallbackTargets.add(moduleId to executable)) {
                 onFirstCallback(moduleId, executable)
             }
             val costToken = AppleMainThreadCost.enterHook()
             val startNs = if (costToken != null) System.nanoTime() else 0L
-            val timedChain = if (costToken != null) TimedChain(chain, costToken) else chain
-            runCatching { delegate.intercept(timedChain) }
+            val tracedChain = TracedCall(call, costToken)
+            runCatching { delegate.intercept(tracedChain) }
                 .also {
                     if (costToken != null) {
                         AppleMainThreadCost.exitHook(
@@ -217,18 +231,20 @@ internal class AppleHookCallbackTracer(
                     }
                 }
                 .onSuccess {
-                    AppleMusicDexKitWatchdog.validation(
-                        executable = executable,
-                        valid = true,
-                        detail = "module=$moduleId callback_completed",
+                    onValidation(
+                        executable,
+                        true,
+                        "module=$moduleId callback_completed",
                     )
                 }
                 .onFailure { error ->
-                    AppleMusicDexKitWatchdog.validation(
-                        executable = executable,
-                        valid = false,
-                        detail = "module=$moduleId ${error::class.java.simpleName}: ${error.message}",
-                    )
+                    if (error !== tracedChain.originalFailure) {
+                        onValidation(
+                            executable,
+                            false,
+                            "module=$moduleId ${error::class.java.simpleName}: ${error.message}",
+                        )
+                    }
                 }
                 .getOrThrow()
         }

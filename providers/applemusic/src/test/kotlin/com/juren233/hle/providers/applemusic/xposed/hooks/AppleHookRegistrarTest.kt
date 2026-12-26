@@ -8,9 +8,11 @@ package com.juren233.hle.providers.applemusic.xposed.hooks
 
 import com.juren233.hyperlyricsenhanced.provider.OfficialProviderCall
 import com.juren233.hyperlyricsenhanced.provider.OfficialProviderInterceptor
+import java.io.IOException
 import java.lang.reflect.Executable
-import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AppleHookRegistrarTest {
@@ -80,22 +82,87 @@ class AppleHookRegistrarTest {
         assertEquals(listOf("toString", "hashCode"), hits)
     }
 
-    private fun chain(): OfficialProviderCall = Proxy.newProxyInstance(
-        OfficialProviderCall::class.java.classLoader,
-        arrayOf(OfficialProviderCall::class.java),
-    ) { _, method, arguments ->
-        when (method.name) {
-            "getExecutable" -> TEST_EXECUTABLE
-            "getThisObject" -> null
-            "getArgs" -> emptyList<Any?>()
-            "getArg" -> null
-            "proceed", "proceedWith" -> "original"
-            "toString" -> "TestChain"
-            "hashCode" -> System.identityHashCode(this)
-            "equals" -> arguments?.firstOrNull() === this
-            else -> error("Unexpected OfficialProviderCall method: ${method.name}")
+    @Test
+    fun `original proceed failure does not mark DexKit validation invalid`() {
+        val validations = mutableListOf<Boolean>()
+        val originalFailure = IOException("stream was reset: CANCEL")
+        val tracer = AppleHookCallbackTracer(
+            withModule = { _, block -> block() },
+            onFirstCallback = { _, _ -> },
+            onValidation = { _, valid, _ -> validations += valid },
+        )
+        val wrapped = tracer.wrap(
+            "hookAmpApiHttpLocalization",
+            TEST_EXECUTABLE,
+            object : OfficialProviderInterceptor {
+                override fun intercept(chain: OfficialProviderCall): Any? = chain.proceed()
+            },
+        )
+
+        val thrown = runCatching { wrapped.intercept(chain(failure = originalFailure)) }.exceptionOrNull()
+
+        assertSame(originalFailure, thrown)
+        assertTrue(validations.isEmpty())
+    }
+
+    @Test
+    fun `plugin callback failure before or after proceed still marks DexKit validation invalid`() {
+        val validations = mutableListOf<Boolean>()
+        val tracer = AppleHookCallbackTracer(
+            withModule = { _, block -> block() },
+            onFirstCallback = { _, _ -> },
+            onValidation = { _, valid, _ -> validations += valid },
+        )
+        val beforeFailure = IllegalStateException("before-boom")
+        val wrappedBefore = tracer.wrap(
+            "module-before",
+            TEST_EXECUTABLE,
+            object : OfficialProviderInterceptor {
+                override fun intercept(chain: OfficialProviderCall): Any? {
+                    throw beforeFailure
+                }
+            },
+        )
+        assertSame(beforeFailure, runCatching { wrappedBefore.intercept(chain()) }.exceptionOrNull())
+
+        val afterOriginal = IOException("stream was reset: CANCEL")
+        val pluginAfter = IllegalStateException("plugin-override-boom")
+        val wrappedAfter = tracer.wrap(
+            "module-after",
+            TEST_EXECUTABLE,
+            object : OfficialProviderInterceptor {
+                override fun intercept(chain: OfficialProviderCall): Any? {
+                    try {
+                        return chain.proceed()
+                    } catch (_: IOException) {
+                        throw pluginAfter
+                    }
+                }
+            },
+        )
+        assertSame(
+            pluginAfter,
+            runCatching { wrappedAfter.intercept(chain(failure = afterOriginal)) }.exceptionOrNull(),
+        )
+        assertEquals(listOf(false, false), validations)
+    }
+
+    private fun chain(failure: Throwable? = null): OfficialProviderCall = object : OfficialProviderCall {
+        override val executable: Executable = TEST_EXECUTABLE
+        override val thisObject: Any? = null
+        override val args: List<Any?> = emptyList()
+
+        override fun proceed(): Any? {
+            failure?.let { throw it }
+            return "original"
         }
-    } as OfficialProviderCall
+
+        override fun proceed(args: Array<out Any?>): Any? = proceed()
+
+        override fun proceedWith(thisObject: Any): Any? = proceed()
+
+        override fun proceedWith(thisObject: Any, args: Array<out Any?>): Any? = proceed()
+    }
 
     private companion object {
         val TEST_EXECUTABLE: Executable = Any::class.java.getDeclaredMethod("toString")

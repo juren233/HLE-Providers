@@ -60,6 +60,11 @@ internal class AppleContentHttpTimingTracker(
         )
     }
 
+    /** 请求因取消或异常提前结束时清理在途记录，避免 [inFlight] 与引用泄漏，且不计入已完成统计。 */
+    fun abort(requestKey: Any): Boolean = synchronized(lock) {
+        requests.remove(requestKey) != null
+    }
+
     private fun buildSummaryLocked(now: Long): Summary {
         val elapsedMs = (now - windowStartedAtMs).coerceAtLeast(0L)
         val native = windowAccumulators.getValue(Source.NATIVE).snapshot(

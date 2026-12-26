@@ -213,23 +213,43 @@ internal fun AppleInternalCatalogResolver.restoreConfiguredStorefront(access: Ca
     val target = configuredStorefront ?: accountStorefront
     val previous = access.storefrontField.get(access.mediaApi) as? String
     access.storefrontField.set(access.mediaApi, target)
+    val cachedMediaApi = access.cachedMediaApi
+    val cachedStorefrontField = access.cachedStorefrontField
+    val hasCachedMediaApi = cachedMediaApi != null && cachedStorefrontField != null
+    val previousCached = if (hasCachedMediaApi) {
+        (cachedStorefrontField!!.get(cachedMediaApi) as? String).also {
+            cachedStorefrontField.set(cachedMediaApi, target)
+        }
+    } else {
+        null
+    }
     lastAppliedConfiguredStorefront = configuredStorefront
-    if (previous != target) {
+    val cachedChanged = hasCachedMediaApi && previousCached != target
+    if (previous != target || cachedChanged) {
         ProviderLogger.info(
             "Apple 内容 UI storefront 已应用: selection=$selection, " +
                 "previous=${previous ?: "unset"}, " +
                 "storefront=${target ?: "account-default"}, " +
-                "accountStorefront=${accountStorefront ?: "account-default"}"
+                "accountStorefront=${accountStorefront ?: "account-default"}" +
+                if (hasCachedMediaApi) {
+                    ", cachedPrevious=${previousCached ?: "unset"}"
+                } else {
+                    ""
+                }
         )
     }
 }
 
 internal fun AppleInternalCatalogResolver.captureAccountStorefront(access: CatalogAccess) {
-    val current = access.storefrontField.get(access.mediaApi) as? String ?: return
-    if (!accountStorefrontCaptured || current != lastAppliedConfiguredStorefront) {
-        accountStorefront = current
-        accountStorefrontCaptured = true
+    val primary = access.storefrontField.get(access.mediaApi) as? String
+    val cached = access.cachedMediaApi?.let { mediaApi ->
+        access.cachedStorefrontField?.get(mediaApi) as? String
     }
+    val current = listOfNotNull(primary, cached).firstOrNull { value ->
+        !accountStorefrontCaptured || value != lastAppliedConfiguredStorefront
+    } ?: return
+    accountStorefront = current
+    accountStorefrontCaptured = true
 }
 
 internal fun AppleInternalCatalogResolver.resolveCachedOriginalEntity(

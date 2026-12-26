@@ -420,6 +420,7 @@ internal enum class AppleMusicRuntimeMember {
     CONTENT_ITEM_SET_SUBTITLE_METHOD,
     CONTENT_ITEM_NOTIFY_CHANGE_METHOD,
     MEDIA_API_HOLDER_GET_MEDIA_API_METHOD,
+    MEDIA_API_HOLDER_GET_MEDIA_API_WITH_HTTP_CACHE_METHOD,
     MEDIA_API_STOREFRONT_FIELD,
     MEDIA_API_DIRECT_QUERY_METHOD,
     CATALOG_RESPONSE_DATA_METHOD,
@@ -5297,6 +5298,8 @@ internal object AppleMusicHookProfiles {
                 runtimeMemberNames = mapOf(
                     AppleMusicRuntimeMember.MEDIA_API_HOLDER_GET_MEDIA_API_METHOD to
                         "getMediaApi",
+                    AppleMusicRuntimeMember.MEDIA_API_HOLDER_GET_MEDIA_API_WITH_HTTP_CACHE_METHOD to
+                        "getMediaApiWithHTTPCache",
                     AppleMusicRuntimeMember.MEDIA_API_STOREFRONT_FIELD to "s",
                     AppleMusicRuntimeMember.MEDIA_API_DIRECT_QUERY_METHOD to "B",
                     AppleMusicRuntimeMember.CATALOG_RESPONSE_DATA_METHOD to "getData",

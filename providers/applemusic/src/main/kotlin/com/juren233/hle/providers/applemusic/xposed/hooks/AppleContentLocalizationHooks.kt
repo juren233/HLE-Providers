@@ -43,6 +43,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 private const val APPLE_REQUEST_SHAPE_TRACE_LIMIT = 300
 private const val CATALOG_URL_TRACE_LIMIT = 80
+private val NO_TIMING_KEY = Any()
 
 internal class AppleContentLocalizationHooks(
     private val runtime: AppleMusicProviderRuntime,
@@ -53,6 +54,8 @@ internal class AppleContentLocalizationHooks(
     private var lastLoggedContentLanguage: String? = null
     /** 每个 amp-api 拦截调用是否计入 Apple 自身在途数；enter/exit 在同一线程配对。 */
     private val ampNativeRequestScopes = ThreadLocalStack<Boolean>()
+    /** 记录在途 HTTP 请求对应的 chain 对象，供 finally/exit 在异常退出时清理计时跟踪。 */
+    private val contentHttpTimingScopes = ThreadLocalStack<Any>()
     private val contentRequestTraceKeys = ConcurrentHashMap.newKeySet<String>()
     private val contentRequestDecisionTraceKeys = ConcurrentHashMap.newKeySet<String>()
     private val contentRequestHeaderTraceKeys = ConcurrentHashMap.newKeySet<String>()
@@ -226,10 +229,18 @@ internal class AppleContentLocalizationHooks(
                 AppleMusicHookPoint.CONTENT_HTTP_LOCALIZATION
             )
             contentHttpTarget = resolved.target
-            runtime.hookRegistrar.installHook(
-                resolved.method,
-                before = { chain -> contentHttpLocalizationBefore(chain, "content-http") },
+            runtime.hookRegistrar.installScopedHook(
+                executable = resolved.method,
+                enter = { chain ->
+                    contentHttpTimingScopes.push(chain.args.firstOrNull() ?: NO_TIMING_KEY)
+                    runCatching { contentHttpLocalizationBefore(chain, "content-http") }
+                        .onFailure { ProviderLogger.error("Apple 内容 HTTP 本地化改写失败", it) }
+                    true
+                },
                 after = ::contentHttpLocalizationAfter,
+                exit = {
+                    abortContentHttpTiming(contentHttpTimingScopes.pop())
+                },
             )
             ProviderLogger.info("Apple 内容 HTTP 本地化 Hook 已安装")
         }.onFailure {
@@ -247,19 +258,21 @@ internal class AppleContentLocalizationHooks(
             val resolved = runtime.hookResolver.resolveMethod(
                 AppleMusicHookPoint.MEDIA_API_AMP_HTTP_INTERCEPTOR
             )
-            // 作用域 Hook：exit 在 finally 中执行，Apple 自身请求在途计数不会因请求抛异常而泄漏。
+            // 作用域 Hook：exit 在 finally 中执行，Apple 自身请求在途计数与耗时跟踪不会因请求抛异常而泄漏。
             runtime.hookRegistrar.installScopedHook(
                 executable = resolved.method,
                 enter = { chain ->
                     val native = !isModuleMarkedAmpRequest(chain)
                     if (native) catalogResolver().nativeAmpRequestsInFlight.incrementAndGet()
                     ampNativeRequestScopes.push(native)
+                    contentHttpTimingScopes.push(chain.args.firstOrNull() ?: NO_TIMING_KEY)
                     runCatching { contentHttpLocalizationBefore(chain, "amp-api") }
                         .onFailure { ProviderLogger.error("Apple amp-api 内容请求改写失败", it) }
                     true
                 },
                 after = ::contentHttpLocalizationAfter,
                 exit = {
+                    abortContentHttpTiming(contentHttpTimingScopes.pop())
                     if (ampNativeRequestScopes.pop() == true) {
                         catalogResolver().nativeAmpRequestsInFlight.decrementAndGet()
                     }
@@ -509,6 +522,13 @@ internal class AppleContentLocalizationHooks(
                     "totalInFlight=${summary.totalInFlight}"
             )
         }
+    }
+
+    private fun abortContentHttpTiming(httpChain: Any?) {
+        if (!AppleProviderEnvironment.diagnosticsEnabled || httpChain == null || httpChain === NO_TIMING_KEY) {
+            return
+        }
+        contentHttpTimingTracker.abort(httpChain)
     }
 
     private fun contentHttpTimingStats(

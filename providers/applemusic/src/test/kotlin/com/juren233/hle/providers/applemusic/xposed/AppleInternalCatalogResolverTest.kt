@@ -1179,4 +1179,55 @@ class AppleInternalCatalogResolverTest {
             )
         )
     }
+
+    @Test
+    fun `restoreConfiguredStorefront syncs primary and cached MediaApi instances`() {
+        class FakeMediaApi(var storefront: String? = null) {
+            @Suppress("UNUSED_PARAMETER")
+            fun query(path: String, params: Map<String, String>, continuation: kotlin.coroutines.Continuation<Any?>): Any? = null
+        }
+
+        val primary = FakeMediaApi(storefront = "in")
+        val cached = FakeMediaApi(storefront = "in")
+        val field = FakeMediaApi::class.java.getDeclaredField("storefront").apply { isAccessible = true }
+        val queryMethod = FakeMediaApi::class.java.getDeclaredMethod(
+            "query",
+            String::class.java,
+            Map::class.java,
+            kotlin.coroutines.Continuation::class.java,
+        )
+        val unsafe = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").run {
+            isAccessible = true
+            get(null) as sun.misc.Unsafe
+        }
+        val resolver = unsafe.allocateInstance(AppleInternalCatalogResolver::class.java) as AppleInternalCatalogResolver
+        val access = CatalogAccess(
+            mediaApi = primary,
+            storefrontField = field,
+            directQueryMethod = queryMethod,
+            continuationType = kotlin.coroutines.Continuation::class.java,
+            emptyCoroutineContext = "empty",
+            cachedMediaApi = cached,
+            cachedStorefrontField = field,
+        )
+
+        resolver.contentUiLanguageSelection = 2 // 美区 (us)
+        resolver.restoreConfiguredStorefront(access)
+        assertEquals("us", primary.storefront)
+        assertEquals("us", cached.storefront)
+        assertEquals("in", resolver.accountStorefront)
+
+        // 若 Apple Music 后续把 cached MediaApi 改回账号区，capture 仍能识别并同步回目标区。
+        cached.storefront = "jp"
+        resolver.restoreConfiguredStorefront(access)
+        assertEquals("jp", resolver.accountStorefront)
+        assertEquals("us", primary.storefront)
+        assertEquals("us", cached.storefront)
+
+        // 切回跟随账号时，两个实例一并恢复账号 storefront。
+        resolver.contentUiLanguageSelection = 0
+        resolver.restoreConfiguredStorefront(access)
+        assertEquals("jp", primary.storefront)
+        assertEquals("jp", cached.storefront)
+    }
 }

@@ -667,6 +667,9 @@ def verify_profile(ctx, profile):
         if getter:
             method(binary_name(getter.return_type), names['MEDIA_API_DIRECT_QUERY_METHOD'],
                    ['java.lang.String', 'java.util.Map', 'kotlin.coroutines.Continuation'], 'java.lang.Object')
+        cached_getter_name = names.get('MEDIA_API_HOLDER_GET_MEDIA_API_WITH_HTTP_CACHE_METHOD')
+        if cached_getter_name:
+            method(binary_name(companion.type_descriptor), cached_getter_name, [])
     field(one('MEDIA_API_LOCALIZATION')['className'], names['MEDIA_API_STOREFRONT_FIELD'], 'java.lang.String')
 
     for point in ['COLLECTION_SURFACE_CLASSES', 'ARTIST_SURFACE_CLASSES']:

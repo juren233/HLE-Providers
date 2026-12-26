@@ -35,15 +35,29 @@ internal fun AppleInternalCatalogResolver.createCatalogAccess(): CatalogAccess {
         ),
     )
         ?: error("Apple MediaApi without HTTP cache unavailable")
+    val storefrontFieldName = resolvedHolder.target.runtimeMemberName(
+        AppleMusicRuntimeMember.MEDIA_API_STOREFRONT_FIELD
+    )
     val storefrontField = findField(
         mediaApi,
-        resolvedHolder.target.runtimeMemberName(
-            AppleMusicRuntimeMember.MEDIA_API_STOREFRONT_FIELD
-        ),
+        storefrontFieldName,
     ).also { field ->
         if (field.type != String::class.java) {
             error("Apple MediaApi storefront field has unexpected type")
         }
+    }
+    val cachedMediaApi = resolvedHolder.target.runtimeMemberNames[
+        AppleMusicRuntimeMember.MEDIA_API_HOLDER_GET_MEDIA_API_WITH_HTTP_CACHE_METHOD
+    ]?.let { methodName ->
+        runCatching { AppleReflection.call(companion, methodName) }
+            .getOrNull()
+            ?.takeIf { it !== mediaApi }
+    }
+    val cachedStorefrontField = cachedMediaApi?.let { cached ->
+        runCatching {
+            findField(cached, storefrontFieldName)
+                .takeIf { field -> field.type == String::class.java }
+        }.getOrNull()
     }
     val directQueryMethod = findDirectCatalogQueryMethod(
         clazz = mediaApi.javaClass,
@@ -62,6 +76,8 @@ internal fun AppleInternalCatalogResolver.createCatalogAccess(): CatalogAccess {
         directQueryMethod = directQueryMethod,
         continuationType = continuationType,
         emptyCoroutineContext = emptyCoroutineContext,
+        cachedMediaApi = cachedMediaApi,
+        cachedStorefrontField = cachedStorefrontField,
     ).also(::captureAccountStorefront)
 }
 

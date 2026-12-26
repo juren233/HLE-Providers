@@ -1093,6 +1093,8 @@ class AppleMusicHookProfilesTest {
         assertEquals(
             mapOf(
                 AppleMusicRuntimeMember.MEDIA_API_HOLDER_GET_MEDIA_API_METHOD to "getMediaApi",
+                AppleMusicRuntimeMember.MEDIA_API_HOLDER_GET_MEDIA_API_WITH_HTTP_CACHE_METHOD to
+                    "getMediaApiWithHTTPCache",
                 AppleMusicRuntimeMember.MEDIA_API_STOREFRONT_FIELD to "s",
                 AppleMusicRuntimeMember.MEDIA_API_DIRECT_QUERY_METHOD to "B",
                 AppleMusicRuntimeMember.CATALOG_RESPONSE_DATA_METHOD to "getData",

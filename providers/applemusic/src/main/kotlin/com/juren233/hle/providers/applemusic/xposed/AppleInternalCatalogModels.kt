@@ -25,6 +25,8 @@ internal data class CatalogAccess(
     val directQueryMethod: Method,
     val continuationType: Class<*>,
     val emptyCoroutineContext: Any,
+    val cachedMediaApi: Any? = null,
+    val cachedStorefrontField: Field? = null,
 )
 
 internal data class CatalogIdentity(

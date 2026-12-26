@@ -84,6 +84,30 @@ class AppleContentHttpTimingTrackerTest {
         assertEquals(null, tracker.finish(Any(), null))
     }
 
+    @Test
+    fun `abort releases in-flight request without counting completion`() {
+        var now = 0L
+        val tracker = AppleContentHttpTimingTracker(
+            clock = { now },
+            summaryIntervalMs = 1_000L,
+        )
+        val canceled = Any()
+        val succeeded = Any()
+
+        tracker.start(canceled, descriptor(AppleContentHttpTimingTracker.Source.NATIVE, "other", 0))
+        tracker.start(succeeded, descriptor(AppleContentHttpTimingTracker.Source.NATIVE, "songs", 0))
+        assertTrue(tracker.abort(canceled))
+        assertFalse(tracker.abort(canceled))
+
+        now = 1_000L
+        val completion = requireNotNull(tracker.finish(succeeded, 200))
+        assertFalse(tracker.abort(succeeded))
+        val summary = requireNotNull(completion.summary)
+        assertEquals(1, summary.native.completed)
+        assertEquals(0, summary.native.inFlight)
+        assertEquals(0, summary.totalInFlight)
+    }
+
     private fun descriptor(
         source: AppleContentHttpTimingTracker.Source,
         category: String,
