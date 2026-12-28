@@ -88,6 +88,34 @@ class AppleMetadataOverrideStoreTest {
     }
 
     @Test
+    fun `original cache miss write revision invalidates when new lookup ids arrive or config changes`() {
+        val store = AppleMetadataOverrideStore()
+        store.mergeLookupIds("1", setOf("1"))
+        store.recordOriginalCacheMiss("1", 123L, cacheWriteRevision = 7L)
+        assertEquals(7L, store.originalCacheMissWriteRevision("1"))
+
+        // Merging an already-known lookup ID must not invalidate the cached miss revision.
+        store.mergeLookupIds("1", setOf("1"))
+        assertEquals(7L, store.originalCacheMissWriteRevision("1"))
+
+        // Merging a genuinely new lookup ID invalidates the miss revision so a probe can retry.
+        store.mergeLookupIds("1", setOf("2"))
+        assertEquals(-1L, store.originalCacheMissWriteRevision("1"))
+
+        store.recordOriginalCacheMiss("1", 456L, cacheWriteRevision = 9L)
+        store.invalidateOriginalCacheMiss("1")
+        assertEquals(-1L, store.originalCacheMissWriteRevision("1"))
+
+        // Invalidating an ID with no miss record must remain a no-op.
+        store.invalidateOriginalCacheMiss("unmissed")
+        assertNull(store.originalCacheMissWriteRevision("unmissed"))
+
+        store.recordOriginalCacheMiss("1", 456L, cacheWriteRevision = 9L)
+        store.onConfigurationChanged()
+        assertNull(store.originalCacheMissWriteRevision("1"))
+    }
+
+    @Test
     fun `configuration event clears overrides and requests but preserves identity facts`() {
         val store = AppleMetadataOverrideStore()
         val value = alias("Title", "Artist", "ja")

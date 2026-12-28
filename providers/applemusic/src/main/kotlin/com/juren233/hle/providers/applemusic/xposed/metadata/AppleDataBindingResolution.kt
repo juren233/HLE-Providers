@@ -7,6 +7,9 @@
 package com.juren233.hle.providers.applemusic.xposed
 
 import android.graphics.Rect
+import android.graphics.drawable.Drawable
+import android.util.SparseArray
+import android.util.SparseIntArray
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -106,7 +109,12 @@ internal fun AppleDataBindingMetadataHooks.resolveVisible(
         host.enrichEntitiesForResolution(listOf(mediaId))
         host.markMetadataVisible(listOf(mediaId))
     }
-    host.effectiveAlias(mediaId)?.let { refreshDataBindings(mediaId, it) }
+    host.effectiveAlias(mediaId)?.let { alias ->
+        val expected = AppliedMetadataAlias(mediaId, alias)
+        if (appliedAliases[binding] != expected || refCount(mediaId) > 1) {
+            refreshDataBindings(mediaId, alias)
+        }
+    }
     host.scheduleMetadataResolution(
         listOf(mediaId),
         RequestPriority.VISIBLE,
@@ -116,15 +124,24 @@ internal fun AppleDataBindingMetadataHooks.resolveVisible(
 
 internal fun AppleDataBindingMetadataHooks.resolvedMediaId(binding: Any): String? {
     bindingMediaIds[binding]?.let { return it }
+    val currentGen = generation(binding)
+    if (resolveMissGenerations[binding] == currentGen) return null
     val fields = bindingContentFields.computeIfAbsent(binding.javaClass) {
         discoverBindingContentFields(it)
     }
+    var anyNonNullField = false
     val candidates = fields.mapNotNull { field ->
         val value = runCatching { field.get(binding) }.getOrNull() ?: return@mapNotNull null
+        anyNonNullField = true
+        linkModelToBinding(value, binding)
         host.bindingCandidateMediaId(value)
     }.distinct()
     val mediaId = candidates.singleOrNull()
     if (mediaId == null) {
+        resolveMissGenerations[binding] = currentGen
+        if (anyNonNullField) {
+            unindexedCandidateBindings.remove(binding)
+        }
         if (AppleProviderEnvironment.diagnosticsEnabled) {
             ProviderLogger.info(
                 "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +
@@ -208,16 +225,17 @@ internal fun AppleDataBindingMetadataHooks.boundRootContainsMediaId(root: View, 
  * 只有 itemView 的声明类型恰好是 `View`（221024 `[PlaylistRowDiag]` 实测）。
  */
 internal fun AppleDataBindingMetadataHooks.recyclerViewHolderItemView(holder: Any): View? {
-    val candidates = holderItemViewFieldCandidates(
-        AppleReflection.hierarchyFields(holder.javaClass),
-        View::class.java,
-    )
-    return candidates.firstNotNullOfOrNull { field ->
-        runCatching {
-            field.isAccessible = true
-            field.get(holder) as? View
-        }.getOrNull()
+    val candidates = holderItemViewFieldsByClass.computeIfAbsent(holder.javaClass) { clazz ->
+        holderItemViewFieldCandidates(
+            AppleReflection.hierarchyFields(clazz),
+            View::class.java,
+        ).onEach { field -> runCatching { field.isAccessible = true } }
     }
+    for (field in candidates) {
+        val value = runCatching { field.get(holder) as? View }.getOrNull()
+        if (value != null) return value
+    }
+    return null
 }
 
 /**
@@ -235,15 +253,14 @@ internal fun holderItemViewFieldCandidates(
 internal fun AppleDataBindingMetadataHooks.recyclerViewFromRecycler(recycler: Any?): Any? {
     recycler ?: return null
     val recyclerClass = recyclerViewClass ?: return null
-    return AppleReflection.hierarchyFields(recycler.javaClass)
-        .asSequence()
-        .firstOrNull { field -> recyclerClass.isAssignableFrom(field.type) }
-        ?.let { field ->
-            runCatching {
-                field.isAccessible = true
-                field.get(recycler)
-            }.getOrNull()
-        }
+    val fields = recyclerFieldByRecyclerClass.computeIfAbsent(recycler.javaClass) { clazz ->
+        AppleReflection.hierarchyFields(clazz)
+            .filter { field -> recyclerClass.isAssignableFrom(field.type) }
+            .take(1)
+            .onEach { field -> runCatching { field.isAccessible = true } }
+    }
+    val field = fields.firstOrNull() ?: return null
+    return runCatching { field.get(recycler) }.getOrNull()
 }
 
 internal fun identityCandidateSet(candidates: List<Any>): Set<Any> =
@@ -263,9 +280,29 @@ internal fun AppleDataBindingMetadataHooks.discoverBindingContentFields(bindingC
     return generateSequence(bindingClass) { current ->
         current.superclass?.takeUnless { it == baseClass }
     }.flatMap { current -> current.declaredFields.asSequence() }
-        .filter { field -> !Modifier.isStatic(field.modifiers) && !field.type.isPrimitive }
+        .filter { field ->
+            !Modifier.isStatic(field.modifiers) &&
+                isPotentialBindingContentFieldType(field.type, baseClass)
+        }
         .onEach { field -> field.isAccessible = true }
         .toList()
+}
+
+internal fun isPotentialBindingContentFieldType(
+    type: Class<*>,
+    bindingBaseClass: Class<*>,
+): Boolean {
+    if (type.isPrimitive || type.isArray || type.isEnum) return false
+    if (View::class.java.isAssignableFrom(type)) return false
+    if (CharSequence::class.java.isAssignableFrom(type)) return false
+    if (Number::class.java.isAssignableFrom(type) || type == java.lang.Boolean::class.java) return false
+    if (Drawable::class.java.isAssignableFrom(type)) return false
+    if (View.OnClickListener::class.java.isAssignableFrom(type)) return false
+    if (View.OnLongClickListener::class.java.isAssignableFrom(type)) return false
+    if (SparseIntArray::class.java.isAssignableFrom(type)) return false
+    if (SparseArray::class.java.isAssignableFrom(type)) return false
+    if (bindingBaseClass.isAssignableFrom(type)) return false
+    return true
 }
 
 internal fun AppleDataBindingMetadataHooks.dataBindingRenderedTexts(root: View): List<String> {

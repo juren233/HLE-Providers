@@ -239,30 +239,24 @@ internal class AppleContentItemMetadataHooks(
                 mediaIds[contentItem]?.let { return it }
             }
         }
-        val subscriptionStoreId = runCatching {
-            AppleReflection.call(
-                contentItem,
-                baseContentItemRuntimeTarget.target.runtimeMemberName(
-                    AppleMusicRuntimeMember.CONTENT_ITEM_SUBSCRIPTION_STORE_ID_GETTER
-                ),
-            ) as? String
-        }.getOrNull()
-        val id = runCatching {
-            AppleReflection.call(
-                contentItem,
-                baseContentItemRuntimeTarget.target.runtimeMemberName(
-                    AppleMusicRuntimeMember.CONTENT_ITEM_ID_GETTER
-                ),
-            ) as? String
-        }.getOrNull()
-        val persistentId = runCatching {
-            AppleReflection.call(
-                contentItem,
-                baseContentItemRuntimeTarget.target.runtimeMemberName(
-                    AppleMusicRuntimeMember.CONTENT_ITEM_PERSISTENT_ID_GETTER
-                ),
-            ) as? Long
-        }.getOrNull()?.takeIf { it > 0L }?.toString()
+        val subscriptionStoreId = AppleReflection.callOrNull(
+            contentItem,
+            baseContentItemRuntimeTarget.target.runtimeMemberName(
+                AppleMusicRuntimeMember.CONTENT_ITEM_SUBSCRIPTION_STORE_ID_GETTER
+            ),
+        ) as? String
+        val id = AppleReflection.callOrNull(
+            contentItem,
+            baseContentItemRuntimeTarget.target.runtimeMemberName(
+                AppleMusicRuntimeMember.CONTENT_ITEM_ID_GETTER
+            ),
+        ) as? String
+        val persistentId = (AppleReflection.callOrNull(
+            contentItem,
+            baseContentItemRuntimeTarget.target.runtimeMemberName(
+                AppleMusicRuntimeMember.CONTENT_ITEM_PERSISTENT_ID_GETTER
+            ),
+        ) as? Long)?.takeIf { it > 0L }?.toString()
         val resolvedMediaId = sequenceOf(subscriptionStoreId, id, persistentId)
             .filterNotNull()
             .firstOrNull { candidate -> candidate.isNotBlank() && candidate.all(Char::isDigit) }

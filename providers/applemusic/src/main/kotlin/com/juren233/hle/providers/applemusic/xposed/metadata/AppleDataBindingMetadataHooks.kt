@@ -83,7 +83,10 @@ internal class AppleDataBindingMetadataHooks(
     private val profiledNotifyItemChanged by lazy { runtime.profiledRecyclerNotifyItemChanged() }
 
     private val bindingRefs = WeakReferenceBuckets<String, Any>()
-    private val bindingInstances = WeakIdentityMap<Any, Unit>()
+    /** 模型对象（ContentItem/MediaEntity/Attributes）到引用它的 DataBinding 的 O(1) 反向索引。 */
+    internal val modelBindings = WeakIdentityMap<Any, ConcurrentLinkedQueue<WeakReference<Any>>>()
+    /** 尚待在首次 executePendingBindings 或解析时建索引的候选 DataBinding（仅限含非 UI 字段的绑定类）。 */
+    internal val unindexedCandidateBindings = WeakIdentityMap<Any, Long>()
     internal val bindingMediaIds =
         Collections.synchronizedMap(WeakHashMap<Any, String>())
     internal val bindingRootViews =
@@ -112,6 +115,7 @@ internal class AppleDataBindingMetadataHooks(
     internal val pendingRefreshes =
         Collections.synchronizedMap(WeakHashMap<Any, PendingDataBindingRefresh>())
     private val bindGenerations = Collections.synchronizedMap(WeakHashMap<Any, Long>())
+    internal val resolveMissGenerations = Collections.synchronizedMap(WeakHashMap<Any, Long>())
     internal val steadyExecuteChecks =
         Collections.synchronizedMap(WeakHashMap<Any, SteadyExecuteCheck>())
     internal val visibleResolutionPosts =
@@ -119,6 +123,9 @@ internal class AppleDataBindingMetadataHooks(
             WeakHashMap<Any, PendingVisibleDataBindingResolution>()
         )
     internal val bindingContentFields = ConcurrentHashMap<Class<*>, List<Field>>()
+    private val bindingFieldsByHolderClass = ConcurrentHashMap<Class<*>, List<Field>>()
+    internal val holderItemViewFieldsByClass = ConcurrentHashMap<Class<*>, List<Field>>()
+    internal val recyclerFieldByRecyclerClass = ConcurrentHashMap<Class<*>, List<Field>>()
 
     @Volatile
     internal var bindingBaseClass: Class<*>? = null
@@ -154,7 +161,9 @@ internal class AppleDataBindingMetadataHooks(
             val observableClass = checkNotNull(classesByRole["observable"]?.clazz)
             val brResolved = checkNotNull(classesByRole["br"])
             bindingBaseClass = bindingClass
+            bindingFieldsByHolderClass.clear()
             recyclerViewClass = classesByRole["recycler"]?.clazz
+            recyclerFieldByRecyclerClass.clear()
             brClass = brResolved.clazz
             resolvedVariableIds.clear()
             val registrationMethod = AppleReflection.findMethod(
@@ -222,7 +231,13 @@ internal class AppleDataBindingMetadataHooks(
             })
             runtime.hookRegistrar.installHook(executeMethod, after = { chain, _ ->
                 val binding = chain.thisObject ?: return@installHook
-                val mediaId = bindingMediaIds[binding] ?: return@installHook
+                val mediaId = bindingMediaIds[binding] ?: run {
+                    if (unindexedCandidateBindings[binding] != null || hasPotentialContentFields(binding.javaClass)) {
+                        indexUnmappedBindingOnExecute(binding)
+                    } else {
+                        null
+                    }
+                } ?: return@installHook
                 val root = bindingRootViews[binding]?.get() ?: return@installHook
                 if (!isRootVisible(root)) return@installHook
                 val currentGen = generation(binding)
@@ -380,15 +395,14 @@ internal class AppleDataBindingMetadataHooks(
     fun bindingFromHolder(holder: Any?): Any? {
         holder ?: return null
         val bindingClass = bindingBaseClass ?: return null
-        return AppleReflection.hierarchyFields(holder.javaClass)
-            .asSequence()
-            .firstOrNull { field -> bindingClass.isAssignableFrom(field.type) }
-            ?.let { field ->
-                runCatching {
-                    field.isAccessible = true
-                    field.get(holder)
-                }.getOrNull()
-            }
+        val fields = bindingFieldsByHolderClass.computeIfAbsent(holder.javaClass) { clazz ->
+            AppleReflection.hierarchyFields(clazz)
+                .filter { field -> bindingClass.isAssignableFrom(field.type) }
+                .take(1)
+                .onEach { field -> runCatching { field.isAccessible = true } }
+        }
+        val field = fields.firstOrNull() ?: return null
+        return runCatching { field.get(holder) }.getOrNull()
     }
 
     fun itemViewFromHolder(holder: Any?): View? =
@@ -399,22 +413,92 @@ internal class AppleDataBindingMetadataHooks(
             bindingRootViews[binding] = WeakReference(root)
             bindingsByRoot[root] = WeakReference(binding)
         }
-        bindingInstances.putIfAbsent(binding, Unit)
+        if (bindingMediaIds[binding] == null && (bindingBaseClass == null || hasPotentialContentFields(binding.javaClass))) {
+            unindexedCandidateBindings.putIfAbsent(binding, generation(binding))
+        }
     }
 
     fun beginModelBind(binding: Any) {
-        synchronized(bindGenerations) {
-            bindGenerations[binding] = (bindGenerations[binding] ?: 0L) + 1L
+        val nextGeneration = synchronized(bindGenerations) {
+            ((bindGenerations[binding] ?: 0L) + 1L).also { bindGenerations[binding] = it }
         }
         host.onBeginBindingModel(binding)
         appliedAliases.remove(binding)
         pendingRefreshes.remove(binding)
         steadyExecuteChecks.remove(binding)
+        resolveMissGenerations.remove(binding)
+        if (bindingBaseClass == null || hasPotentialContentFields(binding.javaClass)) {
+            unindexedCandidateBindings[binding] = nextGeneration
+        }
     }
 
     fun clearMediaId(binding: Any) {
         bindingMediaIds.remove(binding)
         steadyExecuteChecks.remove(binding)
+        resolveMissGenerations.remove(binding)
+        if (bindingBaseClass == null || hasPotentialContentFields(binding.javaClass)) {
+            unindexedCandidateBindings[binding] = generation(binding)
+        }
+    }
+
+    internal fun hasPotentialContentFields(bindingClass: Class<*>): Boolean =
+        bindingContentFields.computeIfAbsent(bindingClass) {
+            discoverBindingContentFields(it)
+        }.isNotEmpty()
+
+    internal fun linkModelToBinding(model: Any, binding: Any) {
+        val bucket = synchronized(modelBindings) {
+            modelBindings[model] ?: ConcurrentLinkedQueue<WeakReference<Any>>().also {
+                modelBindings[model] = it
+            }
+        }
+        var exists = false
+        bucket.forEach { ref ->
+            val target = ref.get()
+            if (target == null) {
+                bucket.remove(ref)
+            } else if (target === binding) {
+                exists = true
+            }
+        }
+        if (!exists) bucket.add(WeakReference(binding))
+    }
+
+    internal fun indexUnmappedBindingOnExecute(binding: Any): String? {
+        val fields = bindingContentFields.computeIfAbsent(binding.javaClass) {
+            discoverBindingContentFields(it)
+        }
+        if (fields.isEmpty()) {
+            unindexedCandidateBindings.remove(binding)
+            return null
+        }
+        var anyNonNullField = false
+        var candidateMediaId: String? = null
+        var multipleMediaIds = false
+        fields.forEach { field ->
+            val value = runCatching { field.get(binding) }.getOrNull() ?: return@forEach
+            anyNonNullField = true
+            linkModelToBinding(value, binding)
+            if (!multipleMediaIds) {
+                val resolved = host.bindingCandidateMediaId(value)
+                if (resolved != null) {
+                    if (candidateMediaId == null) {
+                        candidateMediaId = resolved
+                    } else if (candidateMediaId != resolved) {
+                        multipleMediaIds = true
+                    }
+                }
+            }
+        }
+        val mediaId = if (multipleMediaIds) null else candidateMediaId
+        if (mediaId != null) {
+            register(mediaId, binding)
+            return mediaId
+        }
+        if (anyNonNullField) {
+            unindexedCandidateBindings.remove(binding)
+        }
+        return null
     }
 
     fun generation(binding: Any): Long = synchronized(bindGenerations) {
@@ -430,6 +514,8 @@ internal class AppleDataBindingMetadataHooks(
         val previousMediaId = bindingMediaIds[binding]
         host.onBindingMediaIdChanged(binding, previousMediaId, mediaId)
         bindingMediaIds[binding] = mediaId
+        resolveMissGenerations.remove(binding)
+        unindexedCandidateBindings.remove(binding)
         if (previousMediaId != mediaId) {
             steadyExecuteChecks.remove(binding)
         }
@@ -528,10 +614,10 @@ internal class AppleDataBindingMetadataHooks(
     }
 
     fun recordCurrentRecyclerMediaId(mediaId: String): Boolean {
-        val normalized = mediaId.trim()
-        if (normalized.isEmpty() || !normalized.all(Char::isDigit)) return false
         val capture = activeRecyclerBindCaptures.current ?: return false
         if (!capture.captureMetadata) return false
+        val normalized = mediaId.trim()
+        if (normalized.isEmpty() || !normalized.all(Char::isDigit)) return false
         capture.mediaIds.add(normalized)
         return true
     }
@@ -564,12 +650,6 @@ internal class AppleDataBindingMetadataHooks(
         val invalidateAll = invalidateAllMethod ?: return 0
         val executePending = executePendingBindingsMethod
         val appliedAlias = alias?.let { AppliedMetadataAlias(mediaId, it) }
-        // 默认展示值只用于下面的 debug 日志。
-        val defaultValues = if (AppleProviderEnvironment.diagnosticsEnabled) {
-            alias?.let { host.aliasValues(mediaId, it, null) }
-        } else {
-            null
-        }
         val bindingCandidates = host.boundModelCandidates(mediaId)
         val targets = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
         bindingRefs[mediaId]?.forEach { ref ->
@@ -592,24 +672,61 @@ internal class AppleDataBindingMetadataHooks(
         }
         if (bindingCandidates.isNotEmpty()) {
             val candidateSet = identityCandidateSet(bindingCandidates)
-            bindingInstances.keys().forEach { binding ->
+            fun considerCandidateBinding(binding: Any): Boolean {
+                if (binding in targets) return true
+                val bindingRoot = bindingRootViews[binding]?.get()
+                val rootVisible = bindingRoot?.let(::isRootVisible) == true
+                val existingMediaId = bindingMediaIds[binding]
+                if (existingMediaId != null && existingMediaId != mediaId) {
+                    val recentlyRecycled = appliedAliases[binding] == null &&
+                        pendingRefreshes[binding] == null
+                    if (!recentlyRecycled || (bindingRoot != null && !rootVisible)) {
+                        return false
+                    }
+                }
+                if (
+                    !shouldRefreshExactBoundTarget(
+                        surfaceRelevant,
+                        true,
+                        rootVisible,
+                    ) || !shouldScheduleDataBindingAliasRefresh(
+                        appliedAliases[binding],
+                        pendingRefreshes[binding]?.alias,
+                        appliedAlias,
+                    )
+                ) return true
                 if (bindingReferencesAny(binding, candidateSet)) {
                     bindingMediaIds[binding] = mediaId
-                    if (
-                        shouldRefreshExactBoundTarget(
-                            surfaceRelevant,
-                            true,
-                            bindingRootViews[binding]?.get()?.let(::isRootVisible) == true,
-                        ) && shouldScheduleDataBindingAliasRefresh(
-                            appliedAliases[binding],
-                            pendingRefreshes[binding]?.alias,
-                            appliedAlias,
-                        )
-                    ) targets.add(binding)
+                    bindingRefs.add(mediaId, binding)
+                    unindexedCandidateBindings.remove(binding)
+                    targets.add(binding)
+                    return true
+                }
+                return false
+            }
+
+            // 1) O(1) 反向索引：直接命中引用当前候选模型的绑定对象，避免遍历全应用绑定。
+            bindingCandidates.forEach { candidate ->
+                val bucket = synchronized(modelBindings) { modelBindings[candidate] } ?: return@forEach
+                bucket.forEach { ref ->
+                    val binding = ref.get()
+                    if (binding == null) {
+                        bucket.remove(ref)
+                    } else {
+                        considerCandidateBinding(binding)
+                    }
+                }
+            }
+            // 2) 仅兜底扫描尚在首次 executePendingBindings 前的少量未建索引绑定。
+            val pendingUnindexed = unindexedCandidateBindings.keys()
+            if (pendingUnindexed.isNotEmpty()) {
+                pendingUnindexed.forEach { binding ->
+                    considerCandidateBinding(binding)
                 }
             }
         }
-        if (AppleProviderEnvironment.diagnosticsEnabled) {
+        if (AppleProviderEnvironment.diagnosticsEnabled && targets.isNotEmpty()) {
+            val defaultValues = alias?.let { host.aliasValues(mediaId, it, null) }
             ProviderLogger.info(
                 "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +
                     "event=data_binding_refresh_targets, contentId=$mediaId, " +
@@ -797,6 +914,7 @@ internal class AppleDataBindingMetadataHooks(
         pendingRefreshes.clear()
         steadyExecuteChecks.clear()
         bindGenerations.clear()
+        resolveMissGenerations.clear()
         recyclerRootVisibleResolutionIds.clear()
     }
 

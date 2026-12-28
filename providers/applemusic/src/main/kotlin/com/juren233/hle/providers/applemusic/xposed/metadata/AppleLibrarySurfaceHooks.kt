@@ -51,6 +51,8 @@ internal class AppleLibrarySurfaceHooks(
     private val entityIds = WeakIdentityMap<Any, String>()
     private val entityAttributes = WeakIdentityMap<Any, Any>()
     private val entityEnrichedIds = WeakIdentityMap<Any, String>()
+    private val retainedEntities = WeakIdentityMap<Any, String>()
+    private val appliedEntityAliases = WeakIdentityMap<Any, Alias>()
     private val mediaApiAttributeBindings =
         WeakIdentityMap<Any, InAppMediaApiAttributeBinding>()
     private val mediaApiAttributeProcessedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
@@ -212,50 +214,65 @@ internal class AppleLibrarySurfaceHooks(
     ) {
         val attributes = knownAttributes ?: host.mediaApiEntityAttributes(entity) ?: return
         val binding = InAppMediaApiAttributeBinding(mediaId, kind)
-        if (
+        val alreadyRegistered =
             entityIds[entity] == mediaId &&
-            mediaApiAttributeBindings[attributes] == binding &&
-            !requestResolution &&
-            !retainEntityRef
-        ) return
-        entityIds[entity] = mediaId
-        entityAttributes[entity] = attributes
-        val snapshot = AppleMediaApiAttributeSnapshots.remember(
-            attributes = attributes,
-            name = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.NAME),
-            artistName = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.ARTIST_NAME),
-            albumName = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.ALBUM_NAME),
-        )
-        registerMediaApiAttributes(mediaId, attributes, kind)
-        metadataStore.rememberEntityType(mediaId, localizedEntityTypeForInAppLibraryKind(kind))
-        metadataStore.mergeLookupIds(
-            mediaId,
-            host.mediaApiEntityLookupIds(entity, attributes) + mediaId,
-        )
-        host.mergePlaybackAccountMetadata(
-            mediaId = mediaId,
-            title = snapshot.name,
-            artist = snapshot.artistName,
-        )
-        if (retainEntityRef) {
-            val refs = entityRefs.computeIfAbsent(mediaId) { ConcurrentLinkedQueue() }
-            var registered = false
-            refs.forEach { ref ->
-                val target = ref.entity.get()
-                if (target == null) refs.remove(ref) else if (target === entity) registered = true
-            }
-            if (!registered) {
-                refs.add(
-                    InAppLibraryEntityRef(
-                        entity = WeakReference(entity),
-                        kind = kind,
-                        originalName = snapshot.name,
-                        originalArtist = snapshot.artistName,
-                        originalAlbum = snapshot.albumName,
-                    )
+            mediaApiAttributeBindings[attributes] == binding
+        if (alreadyRegistered && !requestResolution && !retainEntityRef) return
+        if (!alreadyRegistered) {
+            entityIds[entity] = mediaId
+            entityAttributes[entity] = attributes
+            val snapshot = AppleMediaApiAttributeSnapshots.get(attributes)
+                ?: AppleMediaApiAttributeSnapshots.remember(
+                    attributes = attributes,
+                    name = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.NAME),
+                    artistName = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.ARTIST_NAME),
+                    albumName = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.ALBUM_NAME),
                 )
+            registerMediaApiAttributes(mediaId, attributes, kind)
+            metadataStore.rememberEntityType(mediaId, localizedEntityTypeForInAppLibraryKind(kind))
+            metadataStore.mergeLookupIds(
+                mediaId,
+                host.mediaApiEntityLookupIds(entity, attributes) + mediaId,
+            )
+            host.mergePlaybackAccountMetadata(
+                mediaId = mediaId,
+                title = snapshot.name,
+                artist = snapshot.artistName,
+            )
+        }
+        if (retainEntityRef) {
+            if (retainedEntities[entity] != mediaId) {
+                val snapshot = AppleMediaApiAttributeSnapshots.get(attributes)
+                    ?: AppleMediaApiAttributeSnapshots.remember(
+                        attributes = attributes,
+                        name = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.NAME),
+                        artistName = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.ARTIST_NAME),
+                        albumName = mediaApiAttribute(attributes, AppleMediaApiTextAttribute.ALBUM_NAME),
+                    )
+                val refs = entityRefs.computeIfAbsent(mediaId) { ConcurrentLinkedQueue() }
+                var registered = false
+                refs.forEach { ref ->
+                    val target = ref.entity.get()
+                    if (target == null) refs.remove(ref) else if (target === entity) registered = true
+                }
+                if (!registered) {
+                    refs.add(
+                        InAppLibraryEntityRef(
+                            entity = WeakReference(entity),
+                            kind = kind,
+                            originalName = snapshot.name,
+                            originalArtist = snapshot.artistName,
+                            originalAlbum = snapshot.albumName,
+                        )
+                    )
+                }
+                retainedEntities[entity] = mediaId
             }
-            host.effectiveAlias(mediaId)?.let { alias -> applyAliasToEntity(entity, kind, alias) }
+            host.effectiveAlias(mediaId)?.let { alias ->
+                if (appliedEntityAliases[entity] != alias) {
+                    applyAliasToEntity(entity, kind, alias)
+                }
+            }
         }
         if (
             requestResolution &&
@@ -369,10 +386,14 @@ internal class AppleLibrarySurfaceHooks(
                     .onSuccess { changed = true }
             }
         }
+        if (changed) {
+            appliedEntityAliases[entity] = alias
+        }
         return changed
     }
 
     fun restoreOriginalEntities(): Set<String> = buildSet {
+        appliedEntityAliases.clear()
         entityRefs.forEach { (mediaId, refs) ->
             refs.forEach { ref ->
                 val entity = ref.entity.get()
@@ -463,12 +484,10 @@ internal class AppleLibrarySurfaceHooks(
     private fun mediaApiAttribute(
         attributes: Any,
         attribute: AppleMediaApiTextAttribute,
-    ): String? = runCatching {
-        AppleReflection.call(
-            attributes,
-            catalogMember(attribute.getterRuntimeMember),
-        )?.toString()
-    }.getOrNull()?.takeIf(String::isNotBlank)
+    ): String? = AppleReflection.callOrNull(
+        attributes,
+        catalogMember(attribute.getterRuntimeMember),
+    )?.toString()?.takeIf(String::isNotBlank)
 
     private fun setMediaApiAttribute(
         attributes: Any,

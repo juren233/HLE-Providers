@@ -401,16 +401,21 @@ internal fun AppleListenNowHooks.installDebugArtworkLifecycleHooks() {
     }
 }
 
-internal fun AppleListenNowHooks.fieldValueByType(instance: Any, fieldType: Class<*>): Any? =
-    AppleReflection.hierarchyFields(instance.javaClass)
-        .asSequence()
-        .filter { field -> fieldType.isAssignableFrom(field.type) }
-        .firstNotNullOfOrNull { field ->
-            runCatching {
-                field.isAccessible = true
-                field.get(instance)
-            }.getOrNull()
-        }
+private val assignableFieldsByTypeCache =
+    ConcurrentHashMap<Pair<Class<*>, Class<*>>, List<Field>>()
+
+internal fun AppleListenNowHooks.fieldValueByType(instance: Any, fieldType: Class<*>): Any? {
+    val fields = assignableFieldsByTypeCache.computeIfAbsent(instance.javaClass to fieldType) { (clazz, targetType) ->
+        AppleReflection.hierarchyFields(clazz)
+            .filter { field -> targetType.isAssignableFrom(field.type) }
+            .onEach { field -> runCatching { field.isAccessible = true } }
+    }
+    for (field in fields) {
+        val value = runCatching { field.get(instance) }.getOrNull()
+        if (value != null) return value
+    }
+    return null
+}
 
 internal fun AppleListenNowHooks.debugListenNowTraceForDelegate(
     delegate: Any,
@@ -531,6 +536,9 @@ internal fun AppleListenNowHooks.clearMetadataState() {
     inAppListenNowDataBindingPendingRefreshes.clear()
     inAppListenNowModelBuildStates.clear()
     inAppListenNowModelBuildStatesByLiveData.clear()
+    primedListenNowEntities.clear()
+    enrichedListenNowEntities.clear()
+    deferredListenNowPrimes.clear()
 }
 
 internal fun AppleListenNowHooks.hasDataBindingRefs(mediaId: String): Boolean =
@@ -569,8 +577,8 @@ internal fun AppleListenNowHooks.onArtworkDelegateResolved(
         delegateKey = identity.key,
     )
     cacheKey?.let { key ->
-        putInAppListenNowArtworkContinuity(key, urls)
-        if (AppleProviderEnvironment.diagnosticsEnabled && (builderKey != null || hasDebugTrace)) {
+        val stored = putInAppListenNowArtworkContinuity(key, urls)
+        if (stored && AppleProviderEnvironment.diagnosticsEnabled && (builderKey != null || hasDebugTrace)) {
             host.logMetadataIdentity(
                 event = "listen_now_artwork_delegate_cache_stored",
                 details = "contentId=${key.id}, persistentId=${key.persistentId}, " +

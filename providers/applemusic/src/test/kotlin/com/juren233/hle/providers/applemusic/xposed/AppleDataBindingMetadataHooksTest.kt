@@ -6,10 +6,17 @@
 
 package com.juren233.hle.providers.applemusic.xposed
 
+import android.graphics.drawable.Drawable
+import android.util.SparseIntArray
+import android.view.View
+import android.widget.TextView
+import java.lang.reflect.Proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import sun.misc.Unsafe
 
 class AppleDataBindingMetadataHooksTest {
 
@@ -252,5 +259,91 @@ class AppleDataBindingMetadataHooksTest {
         assertFalse(dataBindingAlreadyRendered("Six Feet Under", "Abel Tesfaye", rendered))
         assertFalse(dataBindingAlreadyRendered(null, "Abel Tesfaye", rendered))
         assertFalse(dataBindingAlreadyRendered("D.D. (Original)", "Abel Tesfaye", emptyList()))
+    }
+
+    private open class FakeBindingBase
+    private class FakeNestedBinding : FakeBindingBase()
+    private class FakeMediaEntity
+    private class FakeUiOnlyBinding : FakeBindingBase() {
+        @Suppress("unused")
+        var label: String = "plain"
+    }
+
+    private class FakeModelBinding(
+        @Suppress("unused")
+        var model: FakeMediaEntity? = null,
+    ) : FakeBindingBase()
+
+    @Test
+    fun `potential binding content field type excludes ui primitives and nested bindings`() {
+        assertTrue(isPotentialBindingContentFieldType(FakeMediaEntity::class.java, FakeBindingBase::class.java))
+        assertTrue(isPotentialBindingContentFieldType(Any::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(View::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(TextView::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(String::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(CharSequence::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(Drawable::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(View.OnClickListener::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(SparseIntArray::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(FakeNestedBinding::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(Array<String>::class.java, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(Int::class.javaPrimitiveType!!, FakeBindingBase::class.java))
+        assertFalse(isPotentialBindingContentFieldType(java.lang.Long::class.java, FakeBindingBase::class.java))
+    }
+
+    @Test
+    fun `reverse index skips ui-only bindings, indexes model bindings on execute, and re-arms on recycle`() {
+        val unsafe = Unsafe::class.java.getDeclaredField("theUnsafe").run {
+            isAccessible = true
+            get(null) as Unsafe
+        }
+        val runtime = unsafe.allocateInstance(AppleMusicProviderRuntime::class.java) as AppleMusicProviderRuntime
+        var mappedCandidate: Any? = null
+        val host = Proxy.newProxyInstance(
+            AppleDataBindingMetadataHost::class.java.classLoader,
+            arrayOf(AppleDataBindingMetadataHost::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "bindingCandidateMediaId" -> if (args?.firstOrNull() === mappedCandidate) "1682457852" else null
+                "originalResolutionMode" -> InAppOriginalResolutionMode.AFTER_LOCALIZED
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Long.TYPE -> 0L
+                    List::class.java -> emptyList<Any>()
+                    else -> null
+                }
+            }
+        } as AppleDataBindingMetadataHost
+
+        val hooks = AppleDataBindingMetadataHooks(runtime, host).apply {
+            bindingBaseClass = FakeBindingBase::class.java
+        }
+
+        // UI-only layouts with no potential model fields never enter unindexedCandidateBindings.
+        val uiOnly = FakeUiOnlyBinding()
+        hooks.capture(uiOnly)
+        assertNull(hooks.unindexedCandidateBindings[uiOnly])
+
+        // Model-carrying binding enters unindexedCandidateBindings until indexed on execute.
+        val entity = FakeMediaEntity()
+        val binding = FakeModelBinding(model = entity)
+        hooks.capture(binding)
+        assertEquals(0L, hooks.unindexedCandidateBindings[binding])
+
+        // Even before mediaId is known, execute indexes model -> binding and removes from unindexed fallback set.
+        assertNull(hooks.indexUnmappedBindingOnExecute(binding))
+        assertNull(hooks.unindexedCandidateBindings[binding])
+        assertTrue(hooks.modelBindings[entity]?.any { it.get() === binding } == true)
+
+        // Recycling via beginModelBind re-arms the binding for the new bind generation.
+        hooks.beginModelBind(binding)
+        assertEquals(1L, hooks.unindexedCandidateBindings[binding])
+
+        // When candidate mediaId is known, execute registers the binding directly and prunes unindexed set.
+        mappedCandidate = entity
+        assertEquals("1682457852", hooks.indexUnmappedBindingOnExecute(binding))
+        assertEquals("1682457852", hooks.mediaId(binding))
+        assertNull(hooks.unindexedCandidateBindings[binding])
+        assertTrue(hooks.hasRefs("1682457852"))
     }
 }

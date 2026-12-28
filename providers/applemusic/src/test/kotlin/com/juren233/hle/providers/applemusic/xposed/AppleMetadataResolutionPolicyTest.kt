@@ -126,6 +126,40 @@ class AppleMetadataResolutionPolicyTest {
     }
 
     @Test
+    fun `original cache miss does not retry until cache write revision advances`() {
+        assertFalse(
+            AppleMetadataResolutionEngine.shouldRetryOriginalMetadataCacheProbe(
+                originalResolved = true,
+                lastMissUptimeMillis = 1_000L,
+                nowUptimeMillis = 60_000L,
+                retryAfterMillis = 750L,
+                lastMissCacheWriteRevision = 4L,
+                currentCacheWriteRevision = 4L,
+            )
+        )
+        assertTrue(
+            AppleMetadataResolutionEngine.shouldRetryOriginalMetadataCacheProbe(
+                originalResolved = true,
+                lastMissUptimeMillis = 1_000L,
+                nowUptimeMillis = 1_001L,
+                retryAfterMillis = 750L,
+                lastMissCacheWriteRevision = 4L,
+                currentCacheWriteRevision = 5L,
+            )
+        )
+        assertTrue(
+            AppleMetadataResolutionEngine.shouldRetryOriginalMetadataCacheProbe(
+                originalResolved = true,
+                lastMissUptimeMillis = 1_000L,
+                nowUptimeMillis = 1_001L,
+                retryAfterMillis = 750L,
+                lastMissCacheWriteRevision = -1L,
+                currentCacheWriteRevision = 4L,
+            )
+        )
+    }
+
+    @Test
     fun `metadata without a trustworthy id cannot borrow another songs id`() {
         assertEquals(null, selectTrustworthyMediaId(null, emptyList()))
         assertEquals(null, selectTrustworthyMediaId(null, listOf("1", "2")))

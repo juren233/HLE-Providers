@@ -187,11 +187,11 @@ internal class AppleMetadataSurfaceRuntime(
     }
 
     private fun onSurfaceResumed(owner: Any) {
-        syncRequestScope(coordinator.onSurfaceResumed(owner))
+        scheduleVisibleScopeSync(coordinator.onSurfaceResumed(owner))
     }
 
     private fun onSurfacePaused(owner: Any) {
-        syncRequestScope(coordinator.onSurfacePaused(owner))
+        scheduleVisibleScopeSync(coordinator.onSurfacePaused(owner))
     }
 
     private fun syncRequestScope(

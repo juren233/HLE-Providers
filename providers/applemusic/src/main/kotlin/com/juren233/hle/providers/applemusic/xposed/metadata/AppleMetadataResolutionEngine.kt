@@ -129,9 +129,14 @@ internal object AppleMetadataResolutionEngine {
         lastMissUptimeMillis: Long?,
         nowUptimeMillis: Long,
         retryAfterMillis: Long = ORIGINAL_METADATA_CACHE_MISS_RETRY_MS,
+        lastMissCacheWriteRevision: Long? = null,
+        currentCacheWriteRevision: Long? = null,
     ): Boolean {
         if (!originalResolved) return true
         val lastMiss = lastMissUptimeMillis ?: return false
+        if (lastMissCacheWriteRevision != null && currentCacheWriteRevision != null) {
+            return currentCacheWriteRevision != lastMissCacheWriteRevision
+        }
         return nowUptimeMillis >= lastMiss + retryAfterMillis
     }
 

@@ -110,7 +110,7 @@ internal class AppleCatalogPlaylistMetadataHooks(
     fun observe(entity: Any): String? {
         if (playlistClass?.isInstance(entity) != true) return null
         val catalogId = playlistCatalogIdMethodName?.let { methodName ->
-            runCatching { AppleReflection.call(entity, methodName) as? String }.getOrNull()
+            AppleReflection.callOrNull(entity, methodName) as? String
         }
         val rawId = runCatching { entityId?.invoke(entity) as? String }.getOrNull()
         val id = extractCatalogPlaylistId(catalogId, rawId) ?: return null
@@ -317,14 +317,16 @@ internal class AppleCatalogPlaylistMetadataHooks(
         })
     }
 
-    private fun curatorName(attributes: Any): String? = runCatching {
-        val methodName = curatorMethodName ?: catalog.catalogMember(
-            AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD,
-        )
-        (AppleReflection.call(attributes, methodName) as? String)
+    private fun curatorName(attributes: Any): String? {
+        val methodName = curatorMethodName ?: runCatching {
+            catalog.catalogMember(
+                AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_CURATOR_NAME_METHOD,
+            )
+        }.getOrNull() ?: return null
+        return (AppleReflection.callOrNull(attributes, methodName) as? String)
             ?.trim()
             ?.takeIf(String::isNotEmpty)
-    }.getOrNull()
+    }
 
     private fun current(entry: PlaylistEntry): Boolean =
         entry.generation == generation && entries[entry.id] === entry

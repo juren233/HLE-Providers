@@ -93,6 +93,8 @@ internal object AppleReflection {
         ConcurrentHashMap<Class<*>, List<Field>>()
     private val zeroArgMethodsByClass =
         ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Method>>()
+    private val missingZeroArgMethodsByClass =
+        ConcurrentHashMap<Class<*>, MutableSet<String>>()
     private val indexedMethodsByClass =
         ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, CachedIndexedMethod>>()
     private val missingIndexedMethodsByClass =
@@ -133,6 +135,15 @@ internal object AppleReflection {
         } ?: throw NoSuchMethodException("${instance.javaClass.name}#$name/${args.size}")
         method.isAccessible = true
         return method.invoke(instance, *args)
+    }
+
+    /**
+     * 无参可选调用：方法不存在时直接返回 null 并按 `(Class, name)` 负缓存，
+     * 彻底消除热路径反复抛出 `NoSuchMethodException` 捕获异常栈的开销。
+     */
+    fun callOrNull(instance: Any, name: String): Any? {
+        val method = zeroArgMethodOrNull(instance.javaClass, name) ?: return null
+        return runCatching { method.invoke(instance) }.getOrNull()
     }
 
     /**
@@ -226,14 +237,24 @@ internal object AppleReflection {
     }
 
     /** 无参调用的匹配只看参数个数，结果按类与名称缓存，并只设置一次可访问。 */
+    private fun zeroArgMethodOrNull(clazz: Class<*>, name: String): Method? {
+        zeroArgMethodsByClass[clazz]?.get(name)?.let { return it }
+        if (missingZeroArgMethodsByClass[clazz]?.contains(name) == true) return null
+        val found = methodsNamed(clazz, name).firstOrNull { it.parameterCount == 0 }
+        if (found != null) {
+            found.isAccessible = true
+            zeroArgMethodsByClass.computeIfAbsent(clazz) { ConcurrentHashMap() }[name] = found
+            return found
+        }
+        missingZeroArgMethodsByClass
+            .computeIfAbsent(clazz) { Collections.newSetFromMap(ConcurrentHashMap()) }
+            .add(name)
+        return null
+    }
+
     private fun zeroArgMethod(clazz: Class<*>, name: String): Method =
-        zeroArgMethodsByClass.computeIfAbsent(clazz) { ConcurrentHashMap() }[name]
-            ?: (methodsNamed(clazz, name).firstOrNull { it.parameterCount == 0 }
-                ?: throw NoSuchMethodException("${clazz.name}#$name/0"))
-                .also { method ->
-                    method.isAccessible = true
-                    zeroArgMethodsByClass.getValue(clazz)[name] = method
-                }
+        zeroArgMethodOrNull(clazz, name)
+            ?: throw NoSuchMethodException("${clazz.name}#$name/0")
 
     private fun methodsNamed(clazz: Class<*>, name: String): List<Method> =
         methodsByClass.computeIfAbsent(clazz) { owner ->

@@ -325,6 +325,11 @@ internal fun AppleInternalCatalogResolver.cachedOriginalEntity(
     return hit?.alias
 }
 
+internal fun AppleInternalCatalogResolver.originalCacheWriteRevision(
+    mediaId: String,
+    lookupIds: Collection<String> = emptyList(),
+): Long = persistentOriginalCache.writeRevisionFor(mediaId, lookupIds)
+
 internal fun AppleInternalCatalogResolver.cachedOriginalArtistRegion(artistKeys: Collection<String>): String? =
     persistentOriginalCache.cachedArtistRegion(artistKeys)
 

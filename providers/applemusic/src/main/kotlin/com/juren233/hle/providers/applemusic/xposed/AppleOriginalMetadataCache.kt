@@ -6,8 +6,59 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.os.Handler
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+
+/** 从原名缓存键尾部提取纯数字目录 ID；无纯数字尾部时返回 null。 */
+internal fun originalCacheKeyMediaId(key: String): String? =
+    key.substringAfterLast(':')
+        .trim()
+        .takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
+
+/**
+ * 按 ID 追踪原名缓存写入代次，避免任意一首歌写入原名缓存就令全站已确认未命中的专辑批量失效重查。
+ * 全局预热（[recordGlobalWarm]）与单条写入（[recordPut]）共用同一单调递增序号，查询时取
+ * `max(globalRevision, mediaId 及所有 lookupIds 各自的最新写入代次)`。
+ */
+internal class AppleOriginalCacheWriteRevisions {
+    private val nextRevision = AtomicLong(0L)
+    private val globalRevision = AtomicLong(0L)
+    private val revisionsById = ConcurrentHashMap<String, Long>()
+
+    fun recordGlobalWarm() {
+        globalRevision.set(nextRevision.incrementAndGet())
+    }
+
+    fun recordPut(key: String) {
+        val revision = nextRevision.incrementAndGet()
+        val mediaId = originalCacheKeyMediaId(key)
+        if (mediaId != null) {
+            revisionsById[mediaId] = revision
+        } else {
+            globalRevision.set(revision)
+        }
+    }
+
+    fun revisionFor(
+        mediaId: String,
+        lookupIds: Collection<String> = emptyList(),
+    ): Long {
+        var revision = globalRevision.get()
+        val normalizedId = mediaId.trim()
+        if (normalizedId.isNotEmpty()) {
+            revisionsById[normalizedId]?.let { if (it > revision) revision = it }
+        }
+        lookupIds.forEach { lookupId ->
+            val normalizedLookup = lookupId.trim()
+            if (normalizedLookup.isNotEmpty()) {
+                revisionsById[normalizedLookup]?.let { if (it > revision) revision = it }
+            }
+        }
+        return revision
+    }
+}
 
 /** Independent persistent cache for original-region song, album, and artist metadata. */
 internal class AppleOriginalMetadataCache(
@@ -36,8 +87,15 @@ internal class AppleOriginalMetadataCache(
     private var warmed = false
     private var warming = false
     private val warmCallbacks = mutableListOf<(Int?) -> Unit>()
+    private val writeRevisions = AppleOriginalCacheWriteRevisions()
     @Volatile
     private var enabled = true
+
+    /** 返回该媒体 ID 及其关联 lookupIds 对应的最新原名缓存写入代次。 */
+    fun writeRevisionFor(
+        mediaId: String,
+        lookupIds: Collection<String> = emptyList(),
+    ): Long = writeRevisions.revisionFor(mediaId, lookupIds)
 
     fun setEnabled(value: Boolean) {
         enabled = value
@@ -164,6 +222,9 @@ internal class AppleOriginalMetadataCache(
             }
             if (aliases != null) {
                 synchronized(memoryCache) { memoryCache.putAll(aliases) }
+                if (aliases.isNotEmpty()) {
+                    writeRevisions.recordGlobalWarm()
+                }
             }
             val callbacks = synchronized(warmLock) {
                 warmed = aliases != null
@@ -183,6 +244,7 @@ internal class AppleOriginalMetadataCache(
         val canonicalAlias = canonicalCachedOriginalAlias(alias)
             ?: return
         remember(normalizedKey, canonicalAlias)
+        writeRevisions.recordPut(normalizedKey)
         executor.execute {
             if (!enabled) return@execute
             runCatching { write(normalizedKey, canonicalAlias) }

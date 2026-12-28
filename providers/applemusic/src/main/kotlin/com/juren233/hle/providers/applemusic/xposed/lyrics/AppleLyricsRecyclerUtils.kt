@@ -827,9 +827,16 @@ internal fun AppleLyricsBlurHooks.scheduleAppleLyricsIdlePrefetch(
     recyclerView.postDelayed(runnable, delayMs.coerceAtLeast(0L))
 }
 
+private val lyricsPrefetchVisibleRectScratch = ThreadLocal.withInitial { Rect() }
+
 internal fun AppleLyricsBlurHooks.runAppleLyricsIdlePrefetchStep(recyclerView: View) {
     if (!recyclerView.isAttachedToWindow || !recyclerView.isShown) return
     if (recyclerView.width <= 0 || recyclerView.height <= 0) return
+    val visibleRect = lyricsPrefetchVisibleRectScratch.get()!!
+    if (!recyclerView.getGlobalVisibleRect(visibleRect) ||
+        visibleRect.width() <= 0 ||
+        visibleRect.height() <= 0
+    ) return
     if (recyclerView.isLayoutRequested || recyclerView.isInLayout) return
     val container = recyclerView as? ViewGroup ?: return
     if (container.childCount <= 0) return

@@ -6,6 +6,7 @@
 
 package com.juren233.hle.providers.applemusic.xposed
 
+import com.juren233.hle.providers.applemusic.xposed.internal.WeakIdentityMap
 import java.util.concurrent.atomic.AtomicLong
 
 internal enum class AppleMediaApiTextAttribute(
@@ -97,73 +98,91 @@ internal class AppleMediaApiMetadataCoordinator(
         ).target
     }
 
+    private val entityLookupIdsCache = WeakIdentityMap<Any, Set<String>>()
+    private val entityAttributesCache = WeakIdentityMap<Any, Any>()
+
     fun entityCatalogId(entity: Any, knownAttributes: Any? = null): String? =
-        entityLookupIds(entity, knownAttributes).firstOrNull()
+        librarySurfaceHooks.entityMediaId(entity)
+            ?: entityLookupIds(entity, knownAttributes).firstOrNull()
 
-    fun entityLookupIds(entity: Any, knownAttributes: Any? = null): Set<String> = buildSet {
-        fun addValue(value: Any?) {
-            when (value) {
-                is Array<*> -> value.forEach(::addValue)
-                is Iterable<*> -> value.forEach(::addValue)
-                else -> value?.toString()?.trim()?.takeIf { candidate ->
-                    candidate.isNotEmpty() && candidate.all(Char::isDigit)
-                }?.let(::add)
-            }
+    fun entityLookupIds(entity: Any, knownAttributes: Any? = null): Set<String> {
+        entityLookupIdsCache[entity]?.let { cached ->
+            if (cached.isNotEmpty() || knownAttributes == null) return cached
         }
+        val resolved = buildSet {
+            fun addValue(value: Any?) {
+                when (value) {
+                    is Array<*> -> value.forEach(::addValue)
+                    is Iterable<*> -> value.forEach(::addValue)
+                    else -> value?.toString()?.trim()?.takeIf { candidate ->
+                        candidate.isNotEmpty() && candidate.all(Char::isDigit)
+                    }?.let(::add)
+                }
+            }
 
-        val attributes = knownAttributes ?: entityAttributes(entity)
-        val playParams = attributes?.let {
-            runCatching {
-                AppleReflection.call(
+            val attributes = knownAttributes ?: entityAttributes(entity)
+            val playParams = attributes?.let {
+                AppleReflection.callOrNull(
                     it,
                     catalogMember(AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_PLAY_PARAMS_METHOD),
                 )
-            }.getOrNull()
-        }
-        addValue(playParams?.let {
-            runCatching {
-                AppleReflection.call(
+            }
+            addValue(playParams?.let {
+                AppleReflection.callOrNull(
                     it,
                     catalogMember(AppleMusicRuntimeMember.CATALOG_PLAY_PARAMS_CATALOG_ID_METHOD),
                 )
-            }.getOrNull()
-        })
-        listOf(
-            AppleMusicRuntimeMember.CATALOG_ENTITY_ID_METHOD,
-            AppleMusicRuntimeMember.CATALOG_ENTITY_SUBSCRIPTION_STORE_ID_METHOD,
-            AppleMusicRuntimeMember.CATALOG_ENTITY_ASSET_ADAM_ID_METHOD,
-            AppleMusicRuntimeMember.CATALOG_ENTITY_REPORTING_ADAM_ID_METHOD,
-        ).forEach { runtimeMember ->
+            })
             addValue(
-                runCatching { AppleReflection.call(entity, catalogMember(runtimeMember)) }
-                    .getOrNull()
+                AppleReflection.callOrNull(
+                    entity,
+                    catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_ID_METHOD),
+                )
             )
-        }
-        addValue(
-            runCatching {
-                AppleReflection.call(
+            addValue(
+                AppleReflection.callOrNull(
+                    entity,
+                    catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_SUBSCRIPTION_STORE_ID_METHOD),
+                )
+            )
+            addValue(
+                AppleReflection.callOrNull(
+                    entity,
+                    catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_ASSET_ADAM_ID_METHOD),
+                )
+            )
+            addValue(
+                AppleReflection.callOrNull(
+                    entity,
+                    catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_REPORTING_ADAM_ID_METHOD),
+                )
+            )
+            addValue(
+                AppleReflection.callOrNull(
                     entity,
                     catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_FORMER_IDS_METHOD),
                 )
-            }.getOrNull()
-        )
+            )
+        }
+        if (resolved.isNotEmpty()) {
+            entityLookupIdsCache[entity] = resolved
+        }
+        return resolved
     }
 
-    fun entityAttributes(entity: Any): Any? =
-        runCatching {
-            AppleReflection.call(
-                entity,
-                catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_ATTRIBUTES_METHOD),
-            )
-        }.getOrNull()
+    fun entityAttributes(entity: Any): Any? {
+        entityAttributesCache[entity]?.let { return it }
+        return AppleReflection.callOrNull(
+            entity,
+            catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_ATTRIBUTES_METHOD),
+        )?.also { entityAttributesCache[entity] = it }
+    }
 
     fun attribute(attributes: Any, attribute: AppleMediaApiTextAttribute): String? =
-        runCatching {
-            AppleReflection.call(
-                attributes,
-                catalogMember(attribute.getterRuntimeMember),
-            ) as? String
-        }.getOrNull()
+        AppleReflection.callOrNull(
+            attributes,
+            catalogMember(attribute.getterRuntimeMember),
+        ) as? String
 
     fun primeLibrarySource(source: Any?) {
         source ?: return
@@ -447,23 +466,19 @@ internal class AppleMediaApiMetadataCoordinator(
     }
 
     private fun artistAssociationKeys(entity: Any): Set<String> = buildSet {
-        val relationships = runCatching {
-            AppleReflection.call(
-                entity,
-                catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_RELATIONSHIPS_METHOD),
-            ) as? Map<*, *>
-        }.getOrNull() ?: return@buildSet
+        val relationships = AppleReflection.callOrNull(
+            entity,
+            catalogMember(AppleMusicRuntimeMember.CATALOG_ENTITY_RELATIONSHIPS_METHOD),
+        ) as? Map<*, *> ?: return@buildSet
         val relationship = relationships["artists"] ?: relationships["artist"]
             ?: return@buildSet
-        val rawArtists = runCatching {
-            AppleReflection.call(
-                relationship,
-                catalogMember(AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_ENTITIES_METHOD),
-            ) ?: AppleReflection.call(
-                relationship,
-                catalogMember(AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_DATA_METHOD),
-            )
-        }.getOrNull() ?: return@buildSet
+        val rawArtists = (AppleReflection.callOrNull(
+            relationship,
+            catalogMember(AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_ENTITIES_METHOD),
+        ) ?: AppleReflection.callOrNull(
+            relationship,
+            catalogMember(AppleMusicRuntimeMember.CATALOG_RELATIONSHIP_DATA_METHOD),
+        )) ?: return@buildSet
         val artists: Iterable<*> = when (rawArtists) {
             is Iterable<*> -> rawArtists
             is Array<*> -> rawArtists.asIterable()
@@ -485,13 +500,10 @@ internal class AppleMediaApiMetadataCoordinator(
     }
 
     private fun genreNames(attributes: Any): List<String> {
-        val values = runCatching {
-            AppleReflection.call(
-                attributes,
-                catalogMember(AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAMES_METHOD),
-            )
-        }
-            .getOrNull()
+        val values = AppleReflection.callOrNull(
+            attributes,
+            catalogMember(AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAMES_METHOD),
+        )
         val genres = when (values) {
             is Iterable<*> -> values
             is Array<*> -> values.asIterable()
@@ -501,13 +513,10 @@ internal class AppleMediaApiMetadataCoordinator(
         }
         if (genres.isNotEmpty()) return genres
         return listOfNotNull(
-            runCatching {
-                AppleReflection.call(
-                    attributes,
-                    catalogMember(AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAME_METHOD),
-                ) as? String
-            }
-                .getOrNull()
+            (AppleReflection.callOrNull(
+                attributes,
+                catalogMember(AppleMusicRuntimeMember.CATALOG_ATTRIBUTES_GENRE_NAME_METHOD),
+            ) as? String)
                 ?.trim()
                 ?.takeIf(String::isNotEmpty)
         )

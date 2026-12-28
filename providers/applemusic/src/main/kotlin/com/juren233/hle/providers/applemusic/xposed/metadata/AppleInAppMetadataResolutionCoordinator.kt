@@ -343,19 +343,23 @@ internal class AppleInAppMetadataResolutionCoordinator(
     ) {
         val requestKey = "original-cache:$entityType:$mediaId"
         if (!metadataStore.beginOriginalRequest(requestKey)) return
+        val lookupIds = metadataStore.lookupIds(mediaId).orEmpty()
+        val probeWriteRevision = catalogResolver.originalCacheWriteRevision(mediaId, lookupIds)
         var bindingPhase = true
         catalogResolver.resolveCachedOriginalEntity(
             mediaId = mediaId,
             entityType = entityType,
-            lookupIds = metadataStore.lookupIds(mediaId).orEmpty(),
+            lookupIds = lookupIds,
             onResolved = { alias ->
                 metadataStore.finishOriginalRequest(requestKey)
                 if (!host.isRestoreOriginalEnabled()) return@resolveCachedOriginalEntity
                 if (alias == null) {
                     // 这是一次暂时的缓存未命中，不代表原名永久不存在；资料库页稍后可能写入同一 ID。
+                    // 记录发起查询时的缓存写入代次，后续仅在有新原名写入或新 lookupId 合并时才重查。
                     metadataStore.recordOriginalCacheMiss(
-                        mediaId,
-                        SystemClock.uptimeMillis(),
+                        mediaId = mediaId,
+                        uptimeMillis = SystemClock.uptimeMillis(),
+                        cacheWriteRevision = probeWriteRevision,
                     )
                     metadataStore.markOriginalResolved(mediaId)
                     metadataStore.clearOriginalPending(mediaId)
@@ -606,6 +610,7 @@ internal class AppleInAppMetadataResolutionCoordinator(
             .flatMap { key -> metadataStore.associatedMediaIds(key).orEmpty().asSequence() }
             .distinct()
             .toList()
+        associatedMediaIds.forEach(metadataStore::invalidateOriginalCacheMiss)
         if (readyIds.isNotEmpty() || associatedMediaIds.isNotEmpty()) {
             runtime.mainHandler.post {
                 readyIds.forEach(metadataStore::clearOriginalPending)
@@ -775,6 +780,11 @@ internal class AppleInAppMetadataResolutionCoordinator(
             originalResolved = metadataStore.isOriginalResolved(mediaId),
             lastMissUptimeMillis = metadataStore.originalCacheMissUptimeMillis(mediaId),
             nowUptimeMillis = SystemClock.uptimeMillis(),
+            lastMissCacheWriteRevision = metadataStore.originalCacheMissWriteRevision(mediaId),
+            currentCacheWriteRevision = catalogResolver.originalCacheWriteRevision(
+                mediaId = mediaId,
+                lookupIds = metadataStore.lookupIds(mediaId).orEmpty(),
+            ),
         )
 
     private companion object {

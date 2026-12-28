@@ -43,6 +43,7 @@ internal class AppleMetadataOverrideStore {
     private val originalResolvedIds = ConcurrentHashMap.newKeySet<String>()
     private val originalPendingIds = ConcurrentHashMap.newKeySet<String>()
     private val originalCacheMissUptimeMillis = ConcurrentHashMap<String, Long>()
+    private val originalCacheMissWriteRevisions = ConcurrentHashMap<String, Long>()
     private val originalLanguageByArtistKey = ConcurrentHashMap<String, String>()
 
     @Volatile
@@ -64,6 +65,7 @@ internal class AppleMetadataOverrideStore {
         originalResolvedIds.clear()
         originalPendingIds.clear()
         originalCacheMissUptimeMillis.clear()
+        originalCacheMissWriteRevisions.clear()
         originalLanguageByArtistKey.clear()
         currentPlaybackOverride = null
     }
@@ -212,6 +214,8 @@ internal class AppleMetadataOverrideStore {
         metadataLookupIds.merge(mediaId, lookupIds.toSet()) { previous, incoming ->
             previous + incoming
         }
+        // 新发现的兼容/等价 ID 可能命中已有原名缓存，令该 ID 的未命中代次立即失效以便重查。
+        invalidateOriginalCacheMiss(mediaId)
     }
 
     fun entityType(mediaId: String): LocalizedEntityType? =
@@ -317,15 +321,35 @@ internal class AppleMetadataOverrideStore {
 
     fun pendingOriginalIds(): Set<String> = originalPendingIds.toSet()
 
-    fun recordOriginalCacheMiss(mediaId: String, uptimeMillis: Long) {
+    fun recordOriginalCacheMiss(
+        mediaId: String,
+        uptimeMillis: Long,
+        cacheWriteRevision: Long? = null,
+    ) {
         originalCacheMissUptimeMillis[mediaId] = uptimeMillis
+        if (cacheWriteRevision != null) {
+            originalCacheMissWriteRevisions[mediaId] = cacheWriteRevision
+        } else {
+            originalCacheMissWriteRevisions.remove(mediaId)
+        }
     }
 
     fun originalCacheMissUptimeMillis(mediaId: String): Long? =
         originalCacheMissUptimeMillis[mediaId]
 
+    fun originalCacheMissWriteRevision(mediaId: String): Long? =
+        originalCacheMissWriteRevisions[mediaId]
+
     fun clearOriginalCacheMiss(mediaId: String) {
         originalCacheMissUptimeMillis.remove(mediaId)
+        originalCacheMissWriteRevisions.remove(mediaId)
+    }
+
+    /** 仅当该 ID 存在缓存未命中记录时令其代次失效，使其下次可见时重新核查。 */
+    fun invalidateOriginalCacheMiss(mediaId: String) {
+        if (originalCacheMissUptimeMillis.containsKey(mediaId)) {
+            originalCacheMissWriteRevisions[mediaId] = -1L
+        }
     }
 
     fun originalLanguage(artistKey: String): String? = originalLanguageByArtistKey[artistKey]

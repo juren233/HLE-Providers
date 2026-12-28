@@ -67,6 +67,9 @@ internal class AppleAlbumComposeMetadataHooks(
                     rawId = entityId.invoke(root) as? String,
                     catalogId = host.mediaApiEntityCatalogId(root),
                 ) ?: return null
+                if (page.registered[root] == true && page.ids.size > 1) {
+                    return page
+                }
                 fun register(entity: Any) {
                     val kind = artistComposeEntityKind(entityType.invoke(entity) as? String) ?: return
                     val id = host.mediaApiEntityCatalogId(entity) ?: return

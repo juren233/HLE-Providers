@@ -215,8 +215,7 @@ internal fun mediaApiAttributeArtistIds(
     attributes ?: return emptyList()
     return getterNames
         .mapNotNull { getter ->
-            runCatching { AppleReflection.call(attributes, getter) }
-                .getOrNull()
+            AppleReflection.callOrNull(attributes, getter)
                 ?.toString()
                 ?.trim()
                 ?.takeIf { value ->
@@ -508,11 +507,15 @@ internal fun shouldRetryOriginalMetadataCacheProbe(
     lastMissUptimeMillis: Long?,
     nowUptimeMillis: Long,
     retryAfterMillis: Long = AppleMetadataResolutionEngine.ORIGINAL_METADATA_CACHE_MISS_RETRY_MS,
+    lastMissCacheWriteRevision: Long? = null,
+    currentCacheWriteRevision: Long? = null,
 ): Boolean = AppleMetadataResolutionEngine.shouldRetryOriginalMetadataCacheProbe(
     originalResolved = originalResolved,
     lastMissUptimeMillis = lastMissUptimeMillis,
     nowUptimeMillis = nowUptimeMillis,
     retryAfterMillis = retryAfterMillis,
+    lastMissCacheWriteRevision = lastMissCacheWriteRevision,
+    currentCacheWriteRevision = currentCacheWriteRevision,
 )
 
 internal fun shouldResolveMetadataFromGetter(

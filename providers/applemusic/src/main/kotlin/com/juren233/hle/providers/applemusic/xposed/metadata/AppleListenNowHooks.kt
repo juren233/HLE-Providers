@@ -55,6 +55,8 @@ internal class AppleListenNowHooks(
         WeakIdentityMap<Any, InAppListenNowArtworkContinuityKey>()
     private val inAppListenNowSeededArtwork =
         WeakIdentityMap<Any, InAppListenNowSeededArtwork>()
+    private val entityArtworkIdentityCache =
+        WeakIdentityMap<Any, InAppListenNowArtworkIdentity>()
     @Volatile
     internal var inAppListenNowArtworkContinuityHookInstalled = false
     internal val inAppListenNowDataBindingRefs =
@@ -132,7 +134,10 @@ internal class AppleListenNowHooks(
                     val entity = chain.args.getOrNull(3)
                         ?.takeIf(mediaEntityClass::isInstance)
                         ?: return@installHook
-                    val identity = inAppListenNowArtworkIdentity(entity)
+                    val identity = entityArtworkIdentityCache[entity]
+                        ?: inAppListenNowArtworkIdentity(entity).also {
+                            entityArtworkIdentityCache[entity] = it
+                        }
                     val liveData = runCatching { modelLiveDataField.get(model) }.getOrNull()
                         ?: return@installHook
                     recordInAppListenNowModelBuildState(
@@ -166,8 +171,8 @@ internal class AppleListenNowHooks(
                     val key = identity.key ?: return@installHook
                     inAppListenNowArtworkKeysByLiveData[liveData] = key
                     if (currentUrls.isNotEmpty()) {
-                        putInAppListenNowArtworkContinuity(key, currentUrls)
-                        if (AppleProviderEnvironment.diagnosticsEnabled) {
+                        val stored = putInAppListenNowArtworkContinuity(key, currentUrls)
+                        if (stored && AppleProviderEnvironment.diagnosticsEnabled) {
                             host.logMetadataIdentity(
                                 event = "listen_now_artwork_builder_cache_store",
                                 details = "contentId=${key.id}, persistentId=${key.persistentId}, " +
@@ -296,13 +301,52 @@ internal class AppleListenNowHooks(
      * 都会对全部卡片（221039 约 190 张，一次冷启动重建 4–5 次）重新执行预处理，每张约 2 ms；
      * 同一实体对象、同一 ID、生效别名与“恢复原名”开关都未变时，重做不会产生新的结果。
      */
-    private class PrimedListenNowEntity(
+    internal class PrimedListenNowEntity(
         val mediaId: String,
         val alias: Alias?,
         val restoreOriginal: Boolean,
     )
 
-    private val primedListenNowEntities = WeakIdentityMap<Any, PrimedListenNowEntity>()
+    internal class DeferredListenNowPrime(
+        val entity: WeakReference<Any>,
+        val mediaId: String,
+        val kind: InAppLibraryEntityKind,
+        val attributes: WeakReference<Any>,
+        val entityType: LocalizedEntityType,
+    )
+
+    internal val primedListenNowEntities = WeakIdentityMap<Any, PrimedListenNowEntity>()
+    internal val enrichedListenNowEntities = WeakIdentityMap<Any, String>()
+    internal val nonCatalogListenNowEntities = WeakIdentityMap<Any, Boolean>()
+    private val entityKindCache = ConcurrentHashMap<Class<*>, Int>()
+    internal val deferredListenNowPrimes = ConcurrentHashMap<String, DeferredListenNowPrime>()
+    private val deferredPrimeQueue = AppleBudgetedResultQueue(
+        post = { runtime.mainHandler.post(it) },
+        budgetNs = 4_000_000L,
+        failureMessage = "Apple Music 主页卡片延后预处理失败",
+    )
+
+    private fun resolveListenNowEntityKind(entity: Any): InAppLibraryEntityKind? {
+        val code = entityKindCache.computeIfAbsent(entity.javaClass) {
+            when (
+                inAppLibraryEntityKindForProfileClasses(
+                    entity = entity,
+                    resolvedClasses = libraryEntityRuntimeClasses,
+                )
+            ) {
+                InAppLibraryEntityKind.ALBUM -> 1
+                InAppLibraryEntityKind.SONG -> 2
+                InAppLibraryEntityKind.ARTIST -> 3
+                null -> 0
+            }
+        }
+        return when (code) {
+            1 -> InAppLibraryEntityKind.ALBUM
+            2 -> InAppLibraryEntityKind.SONG
+            3 -> InAppLibraryEntityKind.ARTIST
+            else -> null
+        }
+    }
 
     private fun isListenNowEntitySettled(entity: Any, resolvedCatalogId: String?): Boolean {
         val primed = primedListenNowEntities[entity] ?: return false
@@ -314,18 +358,25 @@ internal class AppleListenNowHooks(
     private fun primeInAppListenNowMetadata(
         entity: Any,
         resolvedCatalogId: String? = null,
+        immediateFullPrime: Boolean = false,
     ) {
         if (isListenNowEntitySettled(entity, resolvedCatalogId)) return
-        val kind = inAppLibraryEntityKindForProfileClasses(
-            entity = entity,
-            resolvedClasses = libraryEntityRuntimeClasses,
-        ) ?: return
+        if (resolvedCatalogId == null && nonCatalogListenNowEntities[entity] == true) return
+        val kind = resolveListenNowEntityKind(entity) ?: run {
+            if (resolvedCatalogId == null) nonCatalogListenNowEntities[entity] = true
+            return
+        }
         val attributes = host.mediaApiEntityAttributes(entity) ?: return
         val mediaId = resolvedCatalogId
             ?.trim()
             ?.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
             ?: host.mediaApiEntityCatalogId(entity, attributes)
-            ?: return
+            ?: run {
+                if (resolvedCatalogId == null) nonCatalogListenNowEntities[entity] = true
+                return
+            }
+        nonCatalogListenNowEntities.remove(entity)
+        // 同步阶段只做轻量登记与内存缓存直写，确保原 builder 复制文本时首帧即命中已有覆盖、绝不闪回原文。
         host.registerLibraryEntity(
             mediaId = mediaId,
             entity = entity,
@@ -334,10 +385,8 @@ internal class AppleListenNowHooks(
             requestResolution = false,
             retainEntityRef = true,
         )
-        host.enrichLibraryEntity(mediaId, entity, kind, attributes)
 
         val entityType = localizedEntityTypeForInAppLibraryKind(kind)
-        val localizedCacheHit = metadataStore.hasConfiguredMetadata(mediaId)
         val originalCacheProbeDue = host.isRestoreOriginalMetadataEnabled() &&
             !metadataStore.hasOriginalMetadata(mediaId) &&
             host.shouldRetryOriginalMetadataCacheProbe(mediaId)
@@ -360,7 +409,117 @@ internal class AppleListenNowHooks(
         } else {
             null
         }
-        if (originalCacheProbeDue && originalCacheHit == null) {
+        val originalApplied = originalCacheHit?.let {
+            host.applyAliasToLibraryEntity(entity, kind, it)
+        } == true
+
+        val needsEnrich = enrichedListenNowEntities[entity] != mediaId
+        val needsAsyncOriginalProbe = originalCacheProbeDue && originalCacheHit == null
+        val cacheMiss = host.shouldRequestOverride(mediaId)
+        if (!needsEnrich && !needsAsyncOriginalProbe && !cacheMiss) {
+            primedListenNowEntities[entity] = PrimedListenNowEntity(
+                mediaId = mediaId,
+                alias = host.effectiveAlias(mediaId),
+                restoreOriginal = host.isRestoreOriginalMetadataEnabled(),
+            )
+            return
+        }
+        if (immediateFullPrime) {
+            deferredListenNowPrimes.remove(mediaId)
+            completeListenNowPrime(
+                entity = entity,
+                mediaId = mediaId,
+                kind = kind,
+                attributes = attributes,
+                entityType = entityType,
+                originalCacheHit = originalCacheHit,
+                originalApplied = originalApplied,
+            )
+            return
+        }
+        // 其余未就绪的重操作（关联艺人/流派补全、异步 SQLite 原名探测、远端目录排期）分片延后执行，
+        // 避免首页 190+ 张卡片在单帧 buildStandardSwoosh 内同步堆积造成掉帧；屏幕上实际绑定到的可见卡
+        // 会在 onModelBound 立即插队优先完成。
+        primedListenNowEntities.remove(entity)
+        val deferred = DeferredListenNowPrime(
+            entity = WeakReference(entity),
+            mediaId = mediaId,
+            kind = kind,
+            attributes = WeakReference(attributes),
+            entityType = entityType,
+        )
+        if (deferredListenNowPrimes.put(mediaId, deferred) == null) {
+            deferredPrimeQueue.enqueue {
+                val pending = deferredListenNowPrimes.remove(mediaId) ?: return@enqueue
+                val liveEntity = pending.entity.get() ?: return@enqueue
+                val liveAttributes = pending.attributes.get() ?: return@enqueue
+                AppleMainThreadCost.section("listen_now_deferred_prime") {
+                    completeListenNowPrime(
+                        entity = liveEntity,
+                        mediaId = pending.mediaId,
+                        kind = pending.kind,
+                        attributes = liveAttributes,
+                        entityType = pending.entityType,
+                        originalCacheHit = null,
+                        originalApplied = false,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun prioritizeDeferredListenNowPrime(mediaId: String) {
+        val pending = deferredListenNowPrimes.remove(mediaId) ?: return
+        val liveEntity = pending.entity.get() ?: return
+        val liveAttributes = pending.attributes.get() ?: return
+        completeListenNowPrime(
+            entity = liveEntity,
+            mediaId = pending.mediaId,
+            kind = pending.kind,
+            attributes = liveAttributes,
+            entityType = pending.entityType,
+            originalCacheHit = null,
+            originalApplied = false,
+        )
+    }
+
+    private fun completeListenNowPrime(
+        entity: Any,
+        mediaId: String,
+        kind: InAppLibraryEntityKind,
+        attributes: Any,
+        entityType: LocalizedEntityType,
+        originalCacheHit: Alias?,
+        originalApplied: Boolean,
+    ) {
+        val previousAlias = host.effectiveAlias(mediaId)
+        host.enrichLibraryEntity(mediaId, entity, kind, attributes)
+        enrichedListenNowEntities[entity] = mediaId
+
+        val localizedCacheHit = metadataStore.hasConfiguredMetadata(mediaId)
+        val originalCacheProbeDue = host.isRestoreOriginalMetadataEnabled() &&
+            !metadataStore.hasOriginalMetadata(mediaId) &&
+            host.shouldRetryOriginalMetadataCacheProbe(mediaId)
+        val resolvedOriginalHit = originalCacheHit ?: if (originalCacheProbeDue) {
+            catalogResolver.cachedOriginalEntity(
+                mediaId = mediaId,
+                entityType = entityType,
+                lookupIds = metadataStore.lookupIds(mediaId),
+            )?.also { alias ->
+                metadataStore.clearOriginalPending(mediaId)
+                host.rememberOriginalMetadataOverride(
+                    mediaId = mediaId,
+                    alias = alias,
+                    confirmed = true,
+                )
+                alias.language.takeIf(String::isNotBlank)?.let { language ->
+                    host.rememberOriginalLanguageForArtist(mediaId, language)
+                }
+            }
+        } else {
+            null
+        }
+        if (originalCacheProbeDue && resolvedOriginalHit == null) {
             // A populated SQLite cache may not be in the bounded in-memory warm set. Probe it
             // before the localized request so a late original result cannot be stranded behind a
             // slow or deduplicated localized callback.
@@ -372,16 +531,20 @@ internal class AppleListenNowHooks(
             )
         }
         val alias = host.effectiveAlias(mediaId)
-        val originalApplied = originalCacheHit?.let {
+        val appliedOriginal = originalApplied || resolvedOriginalHit?.let {
             host.applyAliasToLibraryEntity(entity, kind, it)
         } == true
+        if (alias != null && alias != previousAlias) {
+            host.applyAliasToLibraryEntity(entity, kind, alias)
+            refreshDataBindings(mediaId, alias)
+        }
         val cacheMiss = host.shouldRequestOverride(mediaId)
-        if (cacheMiss || originalCacheProbeDue && originalCacheHit == null) {
+        if (cacheMiss || originalCacheProbeDue && resolvedOriginalHit == null) {
             primedListenNowEntities.remove(entity)
         } else {
             primedListenNowEntities[entity] = PrimedListenNowEntity(
                 mediaId = mediaId,
-                alias = host.effectiveAlias(mediaId),
+                alias = alias,
                 restoreOriginal = host.isRestoreOriginalMetadataEnabled(),
             )
         }
@@ -409,8 +572,8 @@ internal class AppleListenNowHooks(
         }
         if (AppleProviderEnvironment.diagnosticsEnabled && metadataDiagnosticGate.shouldLog(
                 key = "listen_now_metadata_primed/$mediaId",
-                signature = "$kind/$entityType/$localizedCacheHit/${originalCacheHit != null}/" +
-                    "$originalCacheProbeDue/$originalApplied/$cacheMiss/${alias?.hashCode()}",
+                signature = "$kind/$entityType/$localizedCacheHit/${resolvedOriginalHit != null}/" +
+                    "$originalCacheProbeDue/$appliedOriginal/$cacheMiss/${alias?.hashCode()}",
                 nowMs = SystemClock.uptimeMillis(),
             )
         ) {
@@ -418,9 +581,9 @@ internal class AppleListenNowHooks(
                 event = "listen_now_metadata_primed",
                 details = "contentId=$mediaId, kind=$kind, entityType=$entityType, " +
                     "localizedCacheHit=$localizedCacheHit, " +
-                    "originalCacheHit=${originalCacheHit != null}, " +
+                    "originalCacheHit=${resolvedOriginalHit != null}, " +
                     "originalCacheProbeDue=$originalCacheProbeDue, " +
-                    "originalApplied=$originalApplied, " +
+                    "originalApplied=$appliedOriginal, " +
                     "cacheMiss=$cacheMiss, request=$cacheMiss, " +
                     "effectivePresent=${alias != null}, " +
                     "effectiveTitleLength=${alias?.title?.length ?: 0}, " +
@@ -436,7 +599,12 @@ internal class AppleListenNowHooks(
         liveData: Any,
         builderKey: InAppListenNowArtworkContinuityKey?,
     ) {
-        val directMediaId = host.mediaApiEntityCatalogId(entity)
+        val directMediaId = primedListenNowEntities[entity]?.mediaId
+            ?: if (nonCatalogListenNowEntities[entity] == true) {
+                null
+            } else {
+                host.mediaApiEntityCatalogId(entity)
+            }
         val state = InAppListenNowModelBuildState(
             entity = WeakReference(entity),
             liveData = WeakReference(liveData),
@@ -490,8 +658,13 @@ internal class AppleListenNowHooks(
                     binding = WeakReference(binding),
                     bindGeneration = host.dataBindingGeneration(binding),
                 )
-                val mediaId = host.mediaApiEntityCatalogId(entity)
+                val mediaId = primedListenNowEntities[entity]?.mediaId
                     ?: buildState?.catalogId
+                    ?: if (nonCatalogListenNowEntities[entity] == true) {
+                        null
+                    } else {
+                        host.mediaApiEntityCatalogId(entity)
+                    }
                 if (mediaId == null) {
                     applyListenNowModelTextTransformFallback(
                         model = model,
@@ -504,6 +677,7 @@ internal class AppleListenNowHooks(
                 host.captureDataBinding(binding)
                 host.registerDataBinding(mediaId, binding)
                 registerInAppListenNowDataBinding(mediaId, binding)
+                prioritizeDeferredListenNowPrime(mediaId)
                 val alias = host.effectiveAlias(mediaId)
                 if (alias == null) {
                     applyListenNowModelTextTransformFallback(
@@ -619,9 +793,10 @@ internal class AppleListenNowHooks(
                             ?: return@installHook
 
                         var scheduledCatalogAlias = false
-                        if (inAppLibraryEntityKindForProfileClasses(entity, libraryEntityRuntimeClasses) != null) {
-                            primeInAppListenNowMetadata(entity)
-                            val mediaId = host.mediaApiEntityCatalogId(entity)
+                        if (resolveListenNowEntityKind(entity) != null) {
+                            primeInAppListenNowMetadata(entity, immediateFullPrime = true)
+                            val mediaId = primedListenNowEntities[entity]?.mediaId
+                                ?: host.mediaApiEntityCatalogId(entity)
                             if (mediaId != null) {
                                 host.captureDataBinding(binding)
                                 host.registerDataBinding(mediaId, binding)
@@ -629,7 +804,21 @@ internal class AppleListenNowHooks(
                                 val alias = host.effectiveAlias(mediaId)
                                 if (alias != null) {
                                     scheduledCatalogAlias = true
-                                    refreshDataBindings(mediaId, alias)
+                                    val appliedAlias = AppliedMetadataAlias(mediaId, alias)
+                                    val values = host.aliasValues(mediaId, alias, binding)
+                                    val renderedTexts = host.renderedTexts(binding)
+                                    if (
+                                        renderedTexts.isNotEmpty() &&
+                                        dataBindingAliasAlreadyRendered(
+                                            expectedTitle = values.title,
+                                            expectedSubtitle = values.subtitle,
+                                            renderedTexts = renderedTexts,
+                                        )
+                                    ) {
+                                        host.rememberAppliedAlias(binding, appliedAlias)
+                                    } else {
+                                        refreshDataBindings(mediaId, alias)
+                                    }
                                 }
                             }
                         }
@@ -864,7 +1053,11 @@ internal class AppleListenNowHooks(
                 state.catalogId != mediaId
             ) return@post
             state.entity.get()?.let { entity ->
-                primeInAppListenNowMetadata(entity, resolvedCatalogId = mediaId)
+                primeInAppListenNowMetadata(
+                    entity = entity,
+                    resolvedCatalogId = mediaId,
+                    immediateFullPrime = true,
+                )
             }
             registerResolvedInAppListenNowBinding(state, mediaId)
         }
@@ -999,64 +1192,49 @@ internal class AppleListenNowHooks(
         item: Any,
     ): InAppListenNowArtworkIdentity {
         val target = collectionItemRuntimeTarget
-        val id = runCatching {
-            AppleReflection.call(
-                item,
-                target.runtimeMemberName(AppleMusicRuntimeMember.COLLECTION_ITEM_GET_ID_METHOD),
-            )?.toString()
-        }
-            .getOrNull()
-            ?.trim()
+        val id = AppleReflection.callOrNull(
+            item,
+            target.runtimeMemberName(AppleMusicRuntimeMember.COLLECTION_ITEM_GET_ID_METHOD),
+        )?.toString()?.trim().orEmpty()
+        val persistentId = (AppleReflection.callOrNull(
+            item,
+            target.runtimeMemberName(
+                AppleMusicRuntimeMember.COLLECTION_ITEM_GET_PERSISTENT_ID_METHOD
+            ),
+        ) as? Number)?.toLong() ?: 0L
+        val contentType = (AppleReflection.callOrNull(
+            item,
+            target.runtimeMemberName(
+                AppleMusicRuntimeMember.COLLECTION_ITEM_GET_CONTENT_TYPE_METHOD
+            ),
+        ) as? Number)?.toInt() ?: -1
+        @Suppress("UNCHECKED_CAST")
+        val artworkTokenEntries = (AppleReflection.callOrNull(
+            item,
+            target.runtimeMemberName(
+                AppleMusicRuntimeMember.ARTWORK_GET_ALL_ARTWORK_TOKENS_METHOD
+            ),
+        ) as? Map<Any?, Any?>)
             .orEmpty()
-        val persistentId = runCatching {
-            (AppleReflection.call(
-                item,
-                target.runtimeMemberName(
-                    AppleMusicRuntimeMember.COLLECTION_ITEM_GET_PERSISTENT_ID_METHOD
-                ),
-            ) as? Number)?.toLong()
-        }.getOrNull() ?: 0L
-        val contentType = runCatching {
-            (AppleReflection.call(
-                item,
-                target.runtimeMemberName(
-                    AppleMusicRuntimeMember.COLLECTION_ITEM_GET_CONTENT_TYPE_METHOD
-                ),
-            ) as? Number)?.toInt()
-        }.getOrNull() ?: -1
-        val artworkTokenEntries = runCatching {
-            @Suppress("UNCHECKED_CAST")
-            (AppleReflection.call(
-                item,
-                target.runtimeMemberName(
-                    AppleMusicRuntimeMember.ARTWORK_GET_ALL_ARTWORK_TOKENS_METHOD
-                ),
-            ) as? Map<Any?, Any?>)
-                .orEmpty()
-                .entries
-                .mapNotNull { (variant, token) ->
-                    val normalizedToken = token?.toString()?.trim().orEmpty()
-                    if (normalizedToken.isEmpty()) null else "$variant=$normalizedToken"
-                }
-                .sorted()
-        }.getOrDefault(emptyList())
+            .entries
+            .mapNotNull { (variant, token) ->
+                val normalizedToken = token?.toString()?.trim().orEmpty()
+                if (normalizedToken.isEmpty()) null else "$variant=$normalizedToken"
+            }
+            .sorted()
         val artworkTokens = artworkTokenEntries.joinToString("|")
-        val fetchableArtworkToken = runCatching {
-            AppleReflection.call(
-                item,
-                target.runtimeMemberName(
-                    AppleMusicRuntimeMember.ARTWORK_GET_FETCHABLE_ARTWORK_TOKEN_METHOD
-                ),
-            )?.toString()
-        }.getOrNull()?.trim().orEmpty()
-        val artworkToken = runCatching {
-            AppleReflection.call(
-                item,
-                target.runtimeMemberName(
-                    AppleMusicRuntimeMember.ARTWORK_GET_ARTWORK_TOKEN_METHOD
-                ),
-            )?.toString()
-        }.getOrNull()?.trim().orEmpty()
+        val fetchableArtworkToken = AppleReflection.callOrNull(
+            item,
+            target.runtimeMemberName(
+                AppleMusicRuntimeMember.ARTWORK_GET_FETCHABLE_ARTWORK_TOKEN_METHOD
+            ),
+        )?.toString()?.trim().orEmpty()
+        val artworkToken = AppleReflection.callOrNull(
+            item,
+            target.runtimeMemberName(
+                AppleMusicRuntimeMember.ARTWORK_GET_ARTWORK_TOKEN_METHOD
+            ),
+        )?.toString()?.trim().orEmpty()
         val singularArtworkToken = fetchableArtworkToken.ifEmpty { artworkToken }
         val artworkIdentity = artworkTokens.ifEmpty { singularArtworkToken }
         val key = if (id.isEmpty() || persistentId == 0L || artworkIdentity.isEmpty()) {
@@ -1099,14 +1277,24 @@ internal class AppleListenNowHooks(
     internal fun putInAppListenNowArtworkContinuity(
         key: InAppListenNowArtworkContinuityKey,
         urls: Collection<String>,
-    ) {
+    ): Boolean {
         val normalizedUrls = urls.map(String::trim).filter(String::isNotEmpty).distinct()
-        if (normalizedUrls.isEmpty()) return
+        if (normalizedUrls.isEmpty()) return false
+        val now = SystemClock.uptimeMillis()
         synchronized(inAppListenNowArtworkContinuityCache) {
+            val existing = inAppListenNowArtworkContinuityCache[key]
+            if (
+                existing != null &&
+                existing.urls == normalizedUrls &&
+                now - existing.capturedAtUptimeMillis < LISTEN_NOW_ARTWORK_CONTINUITY_TTL_MS / 2
+            ) {
+                return false
+            }
             inAppListenNowArtworkContinuityCache[key] = InAppArtworkContinuityEntry(
                 urls = normalizedUrls,
-                capturedAtUptimeMillis = SystemClock.uptimeMillis(),
+                capturedAtUptimeMillis = now,
             )
+            return true
         }
     }
 

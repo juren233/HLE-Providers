@@ -7,6 +7,7 @@
 package com.juren233.hle.providers.applemusic.xposed
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -39,6 +40,15 @@ class AppleReflectionCallTest {
             assertThrows(NoSuchMethodException::class.java) {
                 AppleReflection.call(Item("a"), "missing")
             }
+        }
+    }
+
+    @Test
+    fun `callOrNull invokes existing zero arg methods and returns null for missing ones`() {
+        assertEquals("a", AppleReflection.callOrNull(Item("a"), "title"))
+        assertEquals("base", AppleReflection.callOrNull(Item("a"), "secret"))
+        repeat(3) {
+            assertNull(AppleReflection.callOrNull(Item("a"), "definitelyMissing"))
         }
     }
 }

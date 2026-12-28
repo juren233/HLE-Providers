@@ -1410,12 +1410,17 @@ internal class AppleOrchestratorInAppMetadataAssembly(
     fun shouldRequestInAppMetadataOverride(mediaId: String): Boolean =
         metadataResolutionCoordinator.shouldRequestOverride(mediaId)
 
-    /** 与旧 Orchestrator 扩展一致：读取当前解析状态与未命中时间，不缓存。 */
+    /** 与旧 Orchestrator 扩展一致：读取当前解析状态、未命中时间与原名缓存写入代次，不缓存。 */
     fun shouldRetryOriginalMetadataCacheProbeFor(mediaId: String): Boolean =
         shouldRetryOriginalMetadataCacheProbe(
             originalResolved = metadataOverrideStore.isOriginalResolved(mediaId),
             lastMissUptimeMillis = metadataOverrideStore.originalCacheMissUptimeMillis(mediaId),
             nowUptimeMillis = SystemClock.uptimeMillis(),
+            lastMissCacheWriteRevision = metadataOverrideStore.originalCacheMissWriteRevision(mediaId),
+            currentCacheWriteRevision = catalogLanguage.internalCatalogResolver.originalCacheWriteRevision(
+                mediaId = mediaId,
+                lookupIds = metadataOverrideStore.lookupIds(mediaId),
+            ),
         )
 
 }
