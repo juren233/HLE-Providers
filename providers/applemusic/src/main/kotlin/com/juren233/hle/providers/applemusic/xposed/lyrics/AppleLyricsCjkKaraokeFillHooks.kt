@@ -120,6 +120,7 @@ internal class AppleLyricsCjkKaraokeFillHooks(
         val curve: TakeoverCurve,
         var accumulatedActiveMs: Float = 0f,
         var lastTickUptimeMs: Long = startUptimeMs,
+        var wasPlaying: Boolean = true,
         var currentFraction: Float,
         var sweepFinished: Boolean = curve is TakeoverCurve.Hold,
         var restingFractionRestored: Boolean = false,
@@ -336,18 +337,27 @@ internal class AppleLyricsCjkKaraokeFillHooks(
     private fun onFeatherLookaheadResult(args: List<Any?>, originalResult: Any?): Any? {
         if (!isEnabled()) return originalResult
         val origFloat = (originalResult as? Number)?.toFloat() ?: return originalResult
+        val isNarrowRuby = args.getOrNull(5) as? Boolean ?: false
+        val wordProps = args.getOrNull(3) ?: return originalResult
+        val binding = args.getOrNull(4) ?: return originalResult
+        val wordText = readWordPropsText(wordProps)
+        // 当同词多字被合并进同一个 lyrics_pronunciation_vertical_group 的顶排水平容器后，
+        // 词内非末字虽满足 width < verticalGroup.width（isNarrowRuby=true），但其右侧紧邻同词下一字、
+        // 并非空白留白；若放行 +0.5×feather 会提前 15dp 溢光到下一字，此处归零与常规紧邻 CJK 字保持一致。
+        if (isNarrowRuby && origFloat > 0f && isAppleCjkSplitText(wordText)) {
+            val wordView = readBindingRootView(binding)
+            if (wordView != null && isNonLastChildInHorizontalGroup(wordView)) {
+                return 0f
+            }
+        }
         if (origFloat > 0f) return originalResult
         val featherFraction = (args.getOrNull(0) as? Number)?.toFloat() ?: return originalResult
         if (!featherFraction.isFinite() || featherFraction <= 0f) return originalResult
-        val isNarrowRuby = args.getOrNull(5) as? Boolean ?: false
         if (isNarrowRuby) return originalResult
 
         val flexbox = args.getOrNull(1) as? ViewGroup ?: return originalResult
         val mask = args.getOrNull(2) ?: return originalResult
-        val wordProps = args.getOrNull(3) ?: return originalResult
-        val binding = args.getOrNull(4) ?: return originalResult
 
-        val wordText = readWordPropsText(wordProps)
         if (!isAppleCjkSplitText(wordText)) return originalResult
 
         val endChild = readIntField(endChildField, mask)
@@ -658,8 +668,10 @@ internal class AppleLyricsCjkKaraokeFillHooks(
                 continue
             }
 
-            val dtMs = (nowUptime - takeover.lastTickUptimeMs).coerceIn(0L, MAX_FRAME_DT_MS)
+            val maxDt = if (takeover.wasPlaying && playing) MAX_CONTINUOUS_FRAME_DT_MS else MAX_FRAME_DT_MS
+            val dtMs = (nowUptime - takeover.lastTickUptimeMs).coerceIn(0L, maxDt)
             takeover.lastTickUptimeMs = nowUptime
+            takeover.wasPlaying = playing
             if (playing && !takeover.sweepFinished) {
                 takeover.accumulatedActiveMs += dtMs.toFloat()
             }
@@ -857,6 +869,13 @@ internal class AppleLyricsCjkKaraokeFillHooks(
         }
     }
 
+    private fun isNonLastChildInHorizontalGroup(wordView: View): Boolean {
+        val parent = wordView.parent as? LinearLayout ?: return false
+        if (parent.orientation != LinearLayout.HORIZONTAL) return false
+        val count = parent.childCount
+        return count > 1 && parent.getChildAt(count - 1) !== wordView
+    }
+
     private fun readIntField(field: Field?, target: Any): Int =
         if (field == null) -1 else runCatching { field.getInt(target) }.getOrDefault(-1)
 
@@ -887,6 +906,7 @@ internal class AppleLyricsCjkKaraokeFillHooks(
         const val MIN_REMAINING_MS = 32L
         const val MAX_REMAINING_MS = 4_000L
         const val MAX_FRAME_DT_MS = 48L
+        const val MAX_CONTINUOUS_FRAME_DT_MS = 400L
         const val RUSH_GRADIENT_DURATION_MS = 500L
 
         /**

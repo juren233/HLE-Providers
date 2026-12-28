@@ -163,54 +163,91 @@ internal class AppleLyricsBlurHooks(
     fun isAppleLyricsRecyclerAdapter(adapter: Any?): Boolean =
         adapter?.javaClass?.name in appleLyricsRecyclerAdapterClassNames
 
-    private fun appleLyricsBlurMode(): Int {
-        val prefs = contentUiLanguagePrefs
-        val configured = prefs?.getInt(
-            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_LYRICS_BLUR_EFFECT,
-            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_EFFECT,
-        ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_EFFECT
-        return AppleLyricsBlurPolicy.normalizeMode(configured)
-    }
-    internal fun appleLyricsBlurAnimationEnabled(): Boolean {
-        val prefs = contentUiLanguagePrefs
-        return prefs?.getBoolean(
+    @Volatile
+    private var cachedBlurMode: Int? = null
+    @Volatile
+    private var cachedBlurAnimationEnabled: Boolean? = null
+    @Volatile
+    private var cachedNativeBlurMinDp: Float =
+        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MIN_RADIUS_DP
+    @Volatile
+    private var cachedNativeBlurMaxDp: Float =
+        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MAX_RADIUS_DP
+    @Volatile
+    private var cachedAdvancedBlurMinPx: Float =
+        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX.toFloat()
+    @Volatile
+    private var cachedAdvancedBlurMaxPx: Float =
+        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX.toFloat()
+    @Volatile
+    private var blurPrefsCached: Boolean = false
+
+    private fun refreshBlurPreferenceCache() {
+        val prefs = contentUiLanguagePrefs ?: run {
+            blurPrefsCached = false
+            cachedBlurMode = null
+            cachedBlurAnimationEnabled = null
+            return
+        }
+        cachedBlurMode = AppleLyricsBlurPolicy.normalizeMode(
+            prefs.getInt(
+                AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_LYRICS_BLUR_EFFECT,
+                AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_EFFECT,
+            ),
+        )
+        cachedBlurAnimationEnabled = prefs.getBoolean(
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_LYRICS_BLUR_ANIMATION,
             AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_ANIMATION,
-        ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_ANIMATION
+        )
+        cachedNativeBlurMinDp = prefs.getFloat(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MIN_RADIUS_DP,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MIN_RADIUS_DP,
+        )
+        cachedNativeBlurMaxDp = prefs.getFloat(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MAX_RADIUS_DP,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MAX_RADIUS_DP,
+        )
+        cachedAdvancedBlurMinPx = prefs.getInt(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX,
+        ).toFloat()
+        cachedAdvancedBlurMaxPx = prefs.getInt(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX,
+        ).toFloat()
+        blurPrefsCached = true
+    }
+
+    private fun appleLyricsBlurMode(): Int {
+        if (!blurPrefsCached) refreshBlurPreferenceCache()
+        return cachedBlurMode ?: AppleLyricsBlurPolicy.normalizeMode(
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_EFFECT,
+        )
+    }
+
+    internal fun appleLyricsBlurAnimationEnabled(): Boolean {
+        if (!blurPrefsCached) refreshBlurPreferenceCache()
+        return cachedBlurAnimationEnabled
+            ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_LYRICS_BLUR_ANIMATION
     }
 
     private fun appleLyricsBlurRadiusRange(mode: Int): ClosedFloatingPointRange<Float> {
-        val prefs = contentUiLanguagePrefs
-        val (configuredMin, configuredMax, allowedMin, allowedMax) =
-            if (mode == AppleLyricsBlurPolicy.NATIVE) {
-                listOf(
-                    prefs?.getFloat(
-                        AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MIN_RADIUS_DP,
-                        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MIN_RADIUS_DP,
-                    ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MIN_RADIUS_DP,
-                    prefs?.getFloat(
-                        AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MAX_RADIUS_DP,
-                        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MAX_RADIUS_DP,
-                    ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_MAX_RADIUS_DP,
-                    AppleMusicPreferenceKeys.MIN_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_RADIUS_DP,
-                    AppleMusicPreferenceKeys.MAX_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_RADIUS_DP,
-                )
-            } else {
-                listOf(
-                    (prefs?.getInt(
-                        AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX,
-                        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX,
-                    ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX)
-                        .toFloat(),
-                    (prefs?.getInt(
-                        AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX,
-                        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX,
-                    ) ?: AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX)
-                        .toFloat(),
-                    AppleMusicPreferenceKeys.MIN_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_RADIUS_PX.toFloat(),
-                    AppleMusicPreferenceKeys.MAX_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_RADIUS_PX.toFloat(),
-                )
-            }
+        if (!blurPrefsCached) refreshBlurPreferenceCache()
+        val configuredMin: Float
+        val configuredMax: Float
+        val allowedMin: Float
+        val allowedMax: Float
+        if (mode == AppleLyricsBlurPolicy.NATIVE) {
+            configuredMin = cachedNativeBlurMinDp
+            configuredMax = cachedNativeBlurMaxDp
+            allowedMin = AppleMusicPreferenceKeys.MIN_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_RADIUS_DP
+            allowedMax = AppleMusicPreferenceKeys.MAX_HOOK_APPLE_MUSIC_NATIVE_LYRICS_BLUR_RADIUS_DP
+        } else {
+            configuredMin = cachedAdvancedBlurMinPx
+            configuredMax = cachedAdvancedBlurMaxPx
+            allowedMin = AppleMusicPreferenceKeys.MIN_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_RADIUS_PX.toFloat()
+            allowedMax = AppleMusicPreferenceKeys.MAX_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_RADIUS_PX.toFloat()
+        }
         val boundedMin = configuredMin.coerceIn(allowedMin, allowedMax)
         val boundedMax = configuredMax.coerceIn(allowedMin, allowedMax)
         return minOf(boundedMin, boundedMax)..maxOf(boundedMin, boundedMax)
@@ -218,7 +255,9 @@ internal class AppleLyricsBlurHooks(
 
 
     fun refreshAppleLyricsBlurEffect() {
+        refreshBlurPreferenceCache()
         mainHandler.post {
+            refreshBlurPreferenceCache()
             val fragment = currentFragment() ?: return@post
             scheduleAppleLyricsBlur(resolveAppleLyricsRecyclerView(fragment))
         }
@@ -261,14 +300,20 @@ internal class AppleLyricsBlurHooks(
 
     private fun resetAppleLyricsBlurRuntimeState(recyclerView: Any?) {
         val recyclerViewAsView = recyclerView as? View ?: return
+        cancelAppleLyricsIdlePrefetch(recyclerViewAsView, clearPositions = true)
         val previous = blurState.removeRuntimeState(recyclerViewAsView)?.pendingApplyBlur
         previous?.let(recyclerViewAsView::removeCallbacks)
         clearAppleLyricsBlurForRecycler(recyclerViewAsView)
+        ensureAppleLyricsRecyclerViewCacheSize(recyclerViewAsView)
+        appleRecyclerAdapter(recyclerViewAsView)?.let { adapter ->
+            blurState.rememberRecycler(adapter, recyclerViewAsView)
+        }
         scheduleAppleLyricsBlur(recyclerViewAsView)
     }
 
     private fun suspendAppleLyricsBlurForScroll(recyclerView: Any?) {
         val recyclerViewAsView = recyclerView as? View ?: return
+        cancelAppleLyricsIdlePrefetch(recyclerViewAsView)
         val becameSuspended = blurState.withRuntimeState(recyclerViewAsView) { state ->
             state.pendingProgrammaticRecenterPosition = null
             state.lastFocusPositions = emptySet()
@@ -401,7 +446,10 @@ internal class AppleLyricsBlurHooks(
         val changed = blurState.withRuntimeState(recyclerView) { state ->
             updateAppleLyricsActivePositions(state, activePositions)
         }
-        if (changed) scheduleAppleLyricsBlur(recyclerView)
+        if (changed) {
+            scheduleAppleLyricsBlur(recyclerView)
+            scheduleAppleLyricsIdlePrefetch(recyclerView)
+        }
     }
 
     private fun updateAppleLyricsActivePositions(
@@ -833,9 +881,16 @@ internal class AppleLyricsBlurHooks(
                         chain.thisObject
                             ?.takeIf(::isAppleLyricsRecyclerView)
                             ?.let { recyclerView ->
+                                val recyclerViewAsView = recyclerView as? View
                                 if (name == "setAdapter") {
                                     resetAppleLyricsBlurRuntimeState(recyclerView)
                                 } else {
+                                    if (recyclerViewAsView != null) {
+                                        ensureAppleLyricsRecyclerViewCacheSize(recyclerViewAsView)
+                                        appleRecyclerAdapter(recyclerViewAsView)?.let { adapter ->
+                                            blurState.rememberRecycler(adapter, recyclerViewAsView)
+                                        }
+                                    }
                                     if (name == "onChildAttachedToWindow") {
                                         // 只有复用且带过模糊状态的视图才可能有残留效果或未结束的动画；
                                         // 无状态视图直接跳过，避免每次挂载都执行效果清除
@@ -849,6 +904,14 @@ internal class AppleLyricsBlurHooks(
                                     }
                                     if (name == "onLayout") {
                                         completeAppleLyricsProgrammaticRecenter(recyclerView)
+                                        if (recyclerViewAsView != null) {
+                                            val needsInitialPrefetch = blurState.withRuntimeState(recyclerViewAsView) { state ->
+                                                state.prefetchedPositions.isEmpty() && state.pendingIdlePrefetch == null && !state.suspendedForScroll
+                                            }
+                                            if (needsInitialPrefetch) {
+                                                scheduleAppleLyricsIdlePrefetch(recyclerViewAsView)
+                                            }
+                                        }
                                     }
                                     scheduleAppleLyricsBlur(recyclerView)
                                 }

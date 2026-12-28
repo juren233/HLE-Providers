@@ -107,6 +107,7 @@ import android.content.SharedPreferences
 
 internal fun AppleLyricsSupplementHooks.ensureAppleLyricTextHooks(songNative: Any) {
     val songId = nativeSongId(songNative)
+    AppleNativeLyricTextCache.noteSongNative(songNative, songId)
     val pronunciationLanguages = nativePronunciationLanguages(songNative)
     rememberApplePronunciationLanguages(songNative, pronunciationLanguages)
     ensureAppleNativeOnlineTranslationHooks(songNative)
@@ -142,7 +143,7 @@ internal fun AppleLyricsSupplementHooks.ensureAppleLyricTextHooks(songNative: An
         ),
     )
     lines.map(Any::javaClass).distinct().forEach { lineClass ->
-        textGetterNames.forEach { name -> hookAppleLyricTextGetter(lineClass, name) }
+        textGetterNames.forEach { name -> hookAppleLyricTextGetter(lineClass, name, isWordClass = false) }
         hookApplePronunciationWordsGetters(lineClass)
     }
 
@@ -170,8 +171,9 @@ internal fun AppleLyricsSupplementHooks.ensureAppleLyricTextHooks(songNative: An
     }
     words.map(Any::javaClass).distinct().forEach { wordClass ->
         hookAppleLyricTextGetter(
-            wordClass,
-            lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_LINE_TEXT_METHOD),
+            clazz = wordClass,
+            name = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_LINE_TEXT_METHOD),
+            isWordClass = true,
         )
     }
 }
@@ -266,6 +268,10 @@ internal fun AppleLyricsSupplementHooks.ensureAppleNativeOnlineTranslationHooks(
         ) return@forEach
 
         hookRegistrar.installResultOverrideHook(method) { chain, original ->
+            if (name == lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_SET_PRONUNCIATION_METHOD)) {
+                AppleNativeLyricTextCache.invalidate()
+                pronunciationState.clearLineDecisions()
+            }
             val songId = nativeSongId(chain.thisObject)
             val requestedLanguage = chain.args.firstOrNull() as? String
             if (

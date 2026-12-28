@@ -8,34 +8,52 @@ package com.juren233.hle.providers.applemusic.xposed
 
 import android.util.Log
 import com.juren233.hyperlyricsenhanced.common.lyric.RomanizationPolicy
+import com.juren233.hyperlyricsenhanced.provider.OfficialProviderCall
+import com.juren233.hyperlyricsenhanced.provider.OfficialProviderInterceptor
 import kotlin.math.abs
 
-internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>, name: String) {
+internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(
+    clazz: Class<*>,
+    name: String,
+    isWordClass: Boolean = false,
+) {
     val method = runCatching {
         AppleReflection.findMethod(clazz, name, parameterCount = 0)
     }.getOrNull() ?: return
     if (method.returnType != String::class.java || !lyricTextInstallDedup.markInstalled(method)) {
         return
     }
-    hookRegistrar.installResultOverrideHook(method) { chain, original ->
-        val originalText = original as? String
-        if (AppleLyricTextTransform.isRawReadActive()) {
-            return@installResultOverrideHook AppleLyricTextTransform.transform(originalText)
-                ?: original
-        }
-        // 补全发音复用 Apple 主句原生 word；只在发音渲染调用栈内替换其显示文本。
-        // 这样 word 仍保留原生父 LyricsLine、lineId、wordId 与主句时间轴。
-        val scopedPronunciationText = pronunciationState.currentWordRenderContext()
-            ?.displayText(chain.thisObject)
-        if (scopedPronunciationText != null) {
-            return@installResultOverrideHook AppleLyricTextTransform.transform(
-                scopedPronunciationText
-            ) ?: scopedPronunciationText
-        }
-        when (name) {
-            lyricsRuntimeMember(
-                AppleMusicRuntimeMember.LYRICS_NATIVE_TRANSLATION_TEXT_METHOD
-            ) -> {
+    val lineTextName = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_LINE_TEXT_METHOD)
+    val bgTextName = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_BACKGROUND_TEXT_METHOD)
+    val translationTextName = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_TRANSLATION_TEXT_METHOD)
+    val pronTextName = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_PRONUNCIATION_TEXT_METHOD)
+    val pronBgTextName = lyricsRuntimeMember(
+        AppleMusicRuntimeMember.LYRICS_NATIVE_PRONUNCIATION_BACKGROUND_TEXT_METHOD,
+    )
+    val rawCacheSlot = when {
+        isWordClass && name == lineTextName -> AppleNativeLyricTextCache.SLOT_WORD_HTML
+        !isWordClass && name == lineTextName -> AppleNativeLyricTextCache.SLOT_LINE_HTML
+        !isWordClass && name == bgTextName -> AppleNativeLyricTextCache.SLOT_LINE_BG_HTML
+        !isWordClass && name == pronTextName -> AppleNativeLyricTextCache.SLOT_LINE_PRON_HTML
+        !isWordClass && name == pronBgTextName -> AppleNativeLyricTextCache.SLOT_LINE_PRON_BG_HTML
+        else -> -1
+    }
+
+    if (rawCacheSlot < 0) {
+        hookRegistrar.installResultOverrideHook(method) { chain, original ->
+            val originalText = original as? String
+            if (AppleLyricTextTransform.isRawReadActive()) {
+                return@installResultOverrideHook AppleLyricTextTransform.transform(originalText)
+                    ?: original
+            }
+            val scopedPronunciationText = pronunciationState.currentWordRenderContext()
+                ?.displayText(chain.thisObject)
+            if (scopedPronunciationText != null) {
+                return@installResultOverrideHook AppleLyricTextTransform.transform(
+                    scopedPronunciationText
+                ) ?: scopedPronunciationText
+            }
+            if (name == translationTextName) {
                 val text = selectAppleLyricsText(
                     official = AppleNativeOnlineTranslationStore.sanitizeContent(originalText),
                     preferFallback = overridesNativeTranslation(currentAppleLyricsSongId),
@@ -51,63 +69,158 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                     )
                 }
                 result
+            } else {
+                AppleLyricTextTransform.transform(originalText) ?: original
             }
-            lyricsRuntimeMember(
-                AppleMusicRuntimeMember.LYRICS_NATIVE_PRONUNCIATION_TEXT_METHOD
-            ) -> {
-                if (shouldHideMandarinPronunciation(lyricObject = chain.thisObject)) {
-                    return@installResultOverrideHook ""
-                }
-                val officialText = RomanizationPolicy.sanitize(
-                    originalText = nativeOriginalLineText(chain.thisObject),
-                    pronunciation = originalText,
-                )
-                val selection = selectAppleLyricsText(
-                    official = officialText,
-                    preferFallback = overridesNativePronunciation(currentAppleLyricsSongId),
-                ) {
-                    onlinePronunciationForNativeLine(chain.thisObject)
-                }
-                val onlineText = selection.text.takeIf { selection.fromFallback }
-                if (onlineText != null) {
-                    reportApplePronunciationRuntimeDiagnostic(
-                        stage = "line_text_overlay",
-                        details = nativeLineDiagnosticDetails(
-                            line = chain.thisObject,
-                            pronunciation = onlineText,
-                        ),
-                    )
-                }
-                val text = selection.text
-                val displayText = ApplePronunciationPolicy.nonNullDisplayText(
-                    AppleLyricTextTransform.transform(text)
-                )
-                logApplePronunciationLineBinding(
-                    line = chain.thisObject,
-                    originalPronunciation = originalText,
-                    officialPronunciation = officialText,
-                    onlinePronunciation = onlineText,
-                    displayText = displayText,
-                )
-                displayText
-            }
-            lyricsRuntimeMember(
-                AppleMusicRuntimeMember.LYRICS_NATIVE_PRONUNCIATION_BACKGROUND_TEXT_METHOD
-            ) -> {
-                if (shouldHideMandarinPronunciation(lyricObject = chain.thisObject)) {
-                    return@installResultOverrideHook ""
-                }
-                val text = RomanizationPolicy.sanitize(
-                    originalText = nativeOriginalBackgroundLineText(chain.thisObject),
-                    pronunciation = originalText,
-                )
-                ApplePronunciationPolicy.nonNullDisplayText(
-                    AppleLyricTextTransform.transform(text)
-                )
-            }
-            else -> AppleLyricTextTransform.transform(originalText) ?: original
         }
+        ProviderLogger.debug("Apple Music 歌词文本转换 Hook 已安装: ${clazz.name}#$name")
+        return
     }
+
+    fun readOriginalCached(chain: OfficialProviderCall, target: Any?): Any? {
+        val cached = AppleNativeLyricTextCache.getRawOrMiss(target, rawCacheSlot)
+        if (cached !== AppleNativeLyricTextCache.MISS) return cached
+        val original = chain.proceed()
+        AppleNativeLyricTextCache.putRaw(target, rawCacheSlot, original as? String)
+        return original
+    }
+
+    hookRegistrar.installInterceptor(
+        executable = method,
+        interceptor = object : OfficialProviderInterceptor {
+            override fun intercept(call: OfficialProviderCall): Any? {
+                val target = call.thisObject
+                if (AppleLyricTextTransform.isRawReadActive()) {
+                    val original = readOriginalCached(call, target)
+                    return AppleLyricTextTransform.transform(original as? String) ?: original
+                }
+                // 补全发音复用 Apple 主句原生 word；只在发音渲染调用栈内替换其显示文本，无需触发原生 proceed。
+                val scopedPronunciationText = pronunciationState.currentWordRenderContext()
+                    ?.displayText(target)
+                if (scopedPronunciationText != null) {
+                    return AppleLyricTextTransform.transform(scopedPronunciationText)
+                        ?: scopedPronunciationText
+                }
+                return when (rawCacheSlot) {
+                    AppleNativeLyricTextCache.SLOT_LINE_PRON_HTML -> {
+                        if (shouldHideMandarinPronunciation(lyricObject = target)) {
+                            return ""
+                        }
+                        val songId = currentAppleLyricsSongId
+                        val overridePron = overridesNativePronunciation(songId)
+                        val onlineRev = nativeOnlineTranslationStore.revision()
+                        val textGen = AppleNativeLyricTextCache.generation
+                        val simplify = AppleLyricTextTransform.isTransformEnabled()
+                        if (target != null) {
+                            pronunciationState.lineDisplayFor(target, rawCacheSlot)?.takeIf {
+                                it.songId == songId &&
+                                    it.overridePronunciation == overridePron &&
+                                    it.onlineRevision == onlineRev &&
+                                    it.textCacheGeneration == textGen &&
+                                    it.simplifyEnabled == simplify
+                            }?.let { return it.displayText }
+                        }
+                        val originalText = readOriginalCached(call, target) as? String
+                        val originalLineText = nativeOriginalLineText(target)
+                        val officialText = RomanizationPolicy.sanitize(
+                            originalText = originalLineText,
+                            pronunciation = originalText,
+                        )
+                        val selection = selectAppleLyricsText(
+                            official = officialText,
+                            preferFallback = overridePron,
+                        ) {
+                            onlinePronunciationForNativeLine(
+                                line = target,
+                                preloadedLineText = originalLineText,
+                                hasPreloadedLineText = true,
+                            )
+                        }
+                        val onlineText = selection.text.takeIf { selection.fromFallback }
+                        if (AppleProviderEnvironment.diagnosticsEnabled && onlineText != null) {
+                            reportApplePronunciationRuntimeDiagnosticLazy(
+                                stage = "line_text_overlay",
+                            ) {
+                                nativeLineDiagnosticDetails(
+                                    line = target,
+                                    pronunciation = onlineText,
+                                )
+                            }
+                        }
+                        val displayText = ApplePronunciationPolicy.nonNullDisplayText(
+                            AppleLyricTextTransform.transform(selection.text)
+                        )
+                        if (target != null) {
+                            pronunciationState.rememberLineDisplay(
+                                line = target,
+                                slot = rawCacheSlot,
+                                decision = CachedApplePronunciationLineTextDecision(
+                                    songId = songId,
+                                    overridePronunciation = overridePron,
+                                    onlineRevision = onlineRev,
+                                    textCacheGeneration = textGen,
+                                    simplifyEnabled = simplify,
+                                    displayText = displayText,
+                                ),
+                            )
+                        }
+                        if (AppleProviderEnvironment.diagnosticsEnabled) {
+                            logApplePronunciationLineBinding(
+                                line = target,
+                                originalPronunciation = originalText,
+                                officialPronunciation = officialText,
+                                onlinePronunciation = onlineText,
+                                displayText = displayText,
+                            )
+                        }
+                        displayText
+                    }
+                    AppleNativeLyricTextCache.SLOT_LINE_PRON_BG_HTML -> {
+                        if (shouldHideMandarinPronunciation(lyricObject = target)) {
+                            return ""
+                        }
+                        val songId = currentAppleLyricsSongId
+                        val textGen = AppleNativeLyricTextCache.generation
+                        val simplify = AppleLyricTextTransform.isTransformEnabled()
+                        if (target != null) {
+                            pronunciationState.lineDisplayFor(target, rawCacheSlot)?.takeIf {
+                                it.songId == songId &&
+                                    it.textCacheGeneration == textGen &&
+                                    it.simplifyEnabled == simplify
+                            }?.let { return it.displayText }
+                        }
+                        val originalText = readOriginalCached(call, target) as? String
+                        val text = RomanizationPolicy.sanitize(
+                            originalText = nativeOriginalBackgroundLineText(target),
+                            pronunciation = originalText,
+                        )
+                        val displayText = ApplePronunciationPolicy.nonNullDisplayText(
+                            AppleLyricTextTransform.transform(text)
+                        )
+                        if (target != null) {
+                            pronunciationState.rememberLineDisplay(
+                                line = target,
+                                slot = rawCacheSlot,
+                                decision = CachedApplePronunciationLineTextDecision(
+                                    songId = songId,
+                                    overridePronunciation = false,
+                                    onlineRevision = 0L,
+                                    textCacheGeneration = textGen,
+                                    simplifyEnabled = simplify,
+                                    displayText = displayText,
+                                ),
+                            )
+                        }
+                        displayText
+                    }
+                    else -> {
+                        val original = readOriginalCached(call, target)
+                        AppleLyricTextTransform.transform(original as? String) ?: original
+                    }
+                }
+            }
+        },
+    )
     ProviderLogger.debug("Apple Music 歌词文本转换 Hook 已安装: ${clazz.name}#$name")
 }
 
@@ -188,36 +301,41 @@ internal fun AppleLyricsSupplementHooks.hookApplePronunciationWordRendering() {
                         val plan = consumeApplePronunciationRenderPlan(vector)
                         if (plan == null) {
                             if (
+                                AppleProviderEnvironment.diagnosticsEnabled &&
                                 nativeOnlineTranslationStore.hasPronunciation(
                                     currentAppleLyricsSongId
                                 ) && nativeVectorSize(vector) > 0
                             ) {
-                                reportApplePronunciationRuntimeDiagnostic(
+                                reportApplePronunciationRuntimeDiagnosticLazy(
                                     stage = "render_plan_miss",
-                                    details = "method=${method.declaringClass.name}#" +
+                                    dedupeKey = "render_plan_miss:${method.name}:" +
+                                        method.parameterCount,
+                                ) {
+                                    "method=${method.declaringClass.name}#" +
                                         "${method.name}/${method.parameterCount}, " +
                                         "vector=${System.identityHashCode(vector)}, " +
                                         "words=${nativeVectorSize(vector)}, " +
-                                        "args=${applePronunciationRenderArgumentSummary(chain.args)}",
-                                    dedupeKey = "render_plan_miss:${method.name}:" +
-                                        method.parameterCount,
-                                )
+                                        "args=${applePronunciationRenderArgumentSummary(chain.args)}"
+                                }
                             }
                             return@enter false
                         }
                         val context = buildApplePronunciationWordRenderContext(vector, plan)
                             ?: return@enter false
-                        reportApplePronunciationRuntimeDiagnostic(
-                            stage = "render_plan_consumed",
-                            details = "method=${method.declaringClass.name}#" +
-                                "${method.name}/${method.parameterCount}, " +
-                                "vector=${System.identityHashCode(vector)}, " +
-                                "words=${nativeVectorSize(vector)}, " +
-                                "pronunciationChars=${plan.pronunciation.length}, " +
-                                "args=${applePronunciationRenderArgumentSummary(chain.args)}",
-                            dedupeKey = "render_plan_consumed:${method.name}:" +
-                                method.parameterCount,
-                        )
+                        if (AppleProviderEnvironment.diagnosticsEnabled) {
+                            reportApplePronunciationRuntimeDiagnosticLazy(
+                                stage = "render_plan_consumed",
+                                dedupeKey = "render_plan_consumed:${method.name}:" +
+                                    method.parameterCount,
+                            ) {
+                                "method=${method.declaringClass.name}#" +
+                                    "${method.name}/${method.parameterCount}, " +
+                                    "vector=${System.identityHashCode(vector)}, " +
+                                    "words=${nativeVectorSize(vector)}, " +
+                                    "pronunciationChars=${plan.pronunciation.length}, " +
+                                    "args=${applePronunciationRenderArgumentSummary(chain.args)}"
+                            }
+                        }
                         pronunciationState.pushWordRenderContext(context)
                         true
                     },
@@ -251,94 +369,173 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
             return@installResultOverrideHook original
         }
         val line = chain.thisObject ?: return@installResultOverrideHook original
-        if (shouldHideMandarinPronunciation(lyricObject = line)) {
+        val songId = currentAppleLyricsSongId
+        val hideMandarin = shouldHideMandarinPronunciation(lyricObject = line)
+        if (hideMandarin) {
             return@installResultOverrideHook emptyApplePronunciationWords(
                 originalVector = original,
                 mainWords = null,
             ) ?: original
         }
-        val originalText = nativeRawLineText(line, originalTextGetter)
-        val officialPronunciation = RomanizationPolicy.sanitize(
-            originalText = originalText,
-            pronunciation = nativeRawLineText(line, pronunciationTextGetter),
-        )
-        val onlinePronunciation = if (onlineFallback) {
-            onlinePronunciationForNativeLine(line)
-        } else {
-            null
+        val overridePronunciation = overridesNativePronunciation(songId)
+        val onlineRevision = nativeOnlineTranslationStore.revision()
+        val textCacheGeneration = AppleNativeLyricTextCache.generation
+        val originalSize = nativeVectorSize(original)
+
+        val cached = pronunciationState.wordsDecisionFor(line, methodName)?.takeIf {
+            it.methodName == methodName &&
+                it.songId == songId &&
+                it.hideMandarin == hideMandarin &&
+                it.overridePronunciation == overridePronunciation &&
+                it.onlineRevision == onlineRevision &&
+                it.textCacheGeneration == textCacheGeneration &&
+                it.originalSize == originalSize
         }
-        val hasValidOfficialWords = officialPronunciation != null &&
-            RomanizationPolicy.sanitize(
-                originalText = originalText,
-                pronunciation = nativeRawWordVectorText(original),
-            ) != null
-        val mainWords = runCatching {
-            AppleReflection.call(
-                line,
-                mainWordsGetter,
-                *chain.args.toTypedArray(),
-            )
-        }.getOrNull()
-        // 用户手动选的发音来源在这一行给出了不同于官方的发音：改用主句时间轴渲染它，
-        // 官方逐字发音与它的文本对不上。
-        val onlineReplacesOfficial = onlinePronunciation != null &&
-            overridesNativePronunciation(currentAppleLyricsSongId) &&
-            AppleNativeOnlineTranslationStore.normalizeText(onlinePronunciation) !=
-            AppleNativeOnlineTranslationStore.normalizeText(officialPronunciation)
-        val hasCompatibleOfficialWords = !onlineReplacesOfficial && hasValidOfficialWords &&
-            ApplePronunciationPolicy.hasCompatibleOfficialWordTiming(
-                mainWordBegins = nativeRenderableWordBegins(mainWords),
-                pronunciationWordBegins = nativeRenderableWordBegins(original),
-            )
-        val mainTimingPronunciation = when {
-            onlineReplacesOfficial -> onlinePronunciation
-            officialPronunciation != null && !hasCompatibleOfficialWords -> {
-                reportApplePronunciationRuntimeDiagnostic(
-                    stage = "official_word_timing_fallback",
-                    details = nativeLineDiagnosticDetails(
-                        line = line,
-                        pronunciation = officialPronunciation,
-                    ) + ", method=$methodName/$parameterCount, " +
-                        "mainBegins=${nativeRenderableWordBegins(mainWords)}, " +
-                        "officialBegins=${nativeRenderableWordBegins(original)}",
-                    dedupeKey = "official_word_timing_fallback:$methodName:" +
-                        runCatching {
-                            lyricsNativeCall(
-                                line,
-                                AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD,
-                            )
-                        }
-                            .getOrNull(),
-                )
-                officialPronunciation
+
+        val wordTrack: ApplePronunciationWordTrack
+        val mainTimingPronunciation: String?
+        val officialPronunciation: String?
+        val onlinePronunciation: String?
+        var mainWords: Any? = null
+        var mainWordsLoaded = false
+        fun loadMainWords(): Any? {
+            if (!mainWordsLoaded) {
+                mainWordsLoaded = true
+                mainWords = runCatching {
+                    AppleReflection.call(
+                        line,
+                        mainWordsGetter,
+                        *chain.args.toTypedArray(),
+                    )
+                }.getOrNull()
             }
-            else -> onlinePronunciation
+            return mainWords
         }
-        val wordTrack = ApplePronunciationPolicy.wordTrack(
-            hasValidOfficialPronunciation = hasCompatibleOfficialWords,
-            hasOnlinePronunciation = mainTimingPronunciation != null,
-        )
+
+        if (cached != null) {
+            wordTrack = cached.wordTrack
+            mainTimingPronunciation = cached.mainTimingPronunciation
+            officialPronunciation = cached.officialPronunciation
+            onlinePronunciation = cached.onlinePronunciation
+        } else {
+            val originalText = nativeRawLineText(line, originalTextGetter)
+            officialPronunciation = RomanizationPolicy.sanitize(
+                originalText = originalText,
+                pronunciation = nativeRawLineText(line, pronunciationTextGetter),
+            )
+            onlinePronunciation = if (onlineFallback) {
+                onlinePronunciationForNativeLine(
+                    line = line,
+                    preloadedLineText = originalText,
+                    hasPreloadedLineText = true,
+                )
+            } else {
+                null
+            }
+            // 用户手动选的发音来源在这一行给出了不同于官方的发音：改用主句时间轴渲染它，
+            // 官方逐字发音与它的文本对不上。
+            val onlineReplacesOfficial = onlinePronunciation != null &&
+                overridePronunciation &&
+                AppleNativeOnlineTranslationStore.normalizeText(onlinePronunciation) !=
+                AppleNativeOnlineTranslationStore.normalizeText(officialPronunciation)
+
+            val hasCompatibleOfficialWords: Boolean
+            var mainBeginsForDiag: List<Int>? = null
+            var officialBeginsForDiag: List<Int>? = null
+            if (!onlineReplacesOfficial && officialPronunciation != null && originalSize > 0) {
+                // officialPronunciation 已通过 RomanizationPolicy.sanitize 校验整行合法性；
+                // 此处仅需未 Hook 的 isWhitespace()/getBegin() 核对逐词起点，避免冷行逐词触发
+                // 已 Hook 的 LyricsWordNative.getHtmlLineText() 导致单行 10-12.5ms 额外开销。
+                val officialBegins = nativeRenderableWordBegins(original)
+                if (officialBegins.isNotEmpty()) {
+                    val mainBegins = nativeRenderableWordBegins(loadMainWords())
+                    mainBeginsForDiag = mainBegins
+                    officialBeginsForDiag = officialBegins
+                    hasCompatibleOfficialWords = ApplePronunciationPolicy.hasCompatibleOfficialWordTiming(
+                        mainWordBegins = mainBegins,
+                        pronunciationWordBegins = officialBegins,
+                    )
+                } else {
+                    hasCompatibleOfficialWords = false
+                }
+            } else {
+                hasCompatibleOfficialWords = false
+            }
+
+            mainTimingPronunciation = when {
+                onlineReplacesOfficial -> onlinePronunciation
+                officialPronunciation != null && !hasCompatibleOfficialWords -> {
+                    if (AppleProviderEnvironment.diagnosticsEnabled) {
+                        reportApplePronunciationRuntimeDiagnosticLazy(
+                            stage = "official_word_timing_fallback",
+                            dedupeKey = "official_word_timing_fallback:$methodName:" +
+                                runCatching {
+                                    lyricsNativeCall(
+                                        line,
+                                        AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD,
+                                    )
+                                }
+                                    .getOrNull(),
+                        ) {
+                            nativeLineDiagnosticDetails(
+                                line = line,
+                                pronunciation = officialPronunciation,
+                            ) + ", method=$methodName/$parameterCount, " +
+                                "mainBegins=${mainBeginsForDiag ?: nativeRenderableWordBegins(loadMainWords())}, " +
+                                "officialBegins=${officialBeginsForDiag ?: nativeRenderableWordBegins(original)}"
+                        }
+                    }
+                    officialPronunciation
+                }
+                else -> onlinePronunciation
+            }
+            wordTrack = ApplePronunciationPolicy.wordTrack(
+                hasValidOfficialPronunciation = hasCompatibleOfficialWords,
+                hasOnlinePronunciation = mainTimingPronunciation != null,
+            )
+            pronunciationState.rememberWordsDecision(
+                line = line,
+                decision = CachedApplePronunciationWordsDecision(
+                    methodName = methodName,
+                    songId = songId,
+                    hideMandarin = hideMandarin,
+                    overridePronunciation = overridePronunciation,
+                    onlineRevision = onlineRevision,
+                    textCacheGeneration = textCacheGeneration,
+                    originalSize = originalSize,
+                    wordTrack = wordTrack,
+                    mainTimingPronunciation = mainTimingPronunciation,
+                    officialPronunciation = officialPronunciation,
+                    onlinePronunciation = onlinePronunciation,
+                ),
+            )
+        }
+
         val resolvedWords = when (wordTrack) {
             ApplePronunciationWordTrack.OFFICIAL -> original
             ApplePronunciationWordTrack.MAIN_LINE_TIMING -> {
-                mainWords?.takeIf { nativeVectorSize(it) > 0 }?.also { vector ->
+                val loadedMain = loadMainWords()
+                loadedMain?.takeIf { nativeVectorSize(it) > 0 }?.also { vector ->
                     registerApplePronunciationRenderPlan(
                         vector = vector,
                         pronunciation = requireNotNull(mainTimingPronunciation),
                     )
-                    reportApplePronunciationRuntimeDiagnostic(
-                        stage = "word_track_registered",
-                        details = nativeLineDiagnosticDetails(
-                            line = line,
-                            pronunciation = mainTimingPronunciation,
-                        ) + ", method=$methodName/$parameterCount, " +
-                            "vector=${System.identityHashCode(vector)}, " +
-                            "words=${nativeVectorSize(vector)}, track=$wordTrack",
-                        dedupeKey = "word_track_registered:$methodName",
-                    )
+                    if (AppleProviderEnvironment.diagnosticsEnabled) {
+                        reportApplePronunciationRuntimeDiagnosticLazy(
+                            stage = "word_track_registered",
+                            dedupeKey = "word_track_registered:$methodName",
+                        ) {
+                            nativeLineDiagnosticDetails(
+                                line = line,
+                                pronunciation = mainTimingPronunciation,
+                            ) + ", method=$methodName/$parameterCount, " +
+                                "vector=${System.identityHashCode(vector)}, " +
+                                "words=${nativeVectorSize(vector)}, track=$wordTrack"
+                        }
+                    }
                 } ?: emptyApplePronunciationWords(
                     originalVector = original,
-                    mainWords = mainWords,
+                    mainWords = loadedMain,
                 ) ?: original
             }
             ApplePronunciationWordTrack.HIDDEN -> emptyApplePronunciationWords(
@@ -346,15 +543,17 @@ private fun AppleLyricsSupplementHooks.hookApplePronunciationWordsGetter(
                 mainWords = null,
             ) ?: original
         }
-        logApplePronunciationWordBinding(
-            line = line,
-            methodName = methodName,
-            wordTrack = wordTrack,
-            originalWords = original,
-            resolvedWords = resolvedWords,
-            officialPronunciation = officialPronunciation,
-            onlinePronunciation = onlinePronunciation,
-        )
+        if (AppleProviderEnvironment.diagnosticsEnabled) {
+            logApplePronunciationWordBinding(
+                line = line,
+                methodName = methodName,
+                wordTrack = wordTrack,
+                originalWords = original,
+                resolvedWords = resolvedWords,
+                officialPronunciation = officialPronunciation,
+                onlinePronunciation = onlinePronunciation,
+            )
+        }
         resolvedWords
     }
     ProviderLogger.debug(
@@ -453,6 +652,22 @@ internal fun AppleLyricsSupplementHooks.reportApplePronunciationRuntimeDiagnosti
     AppleProviderEnvironment.reportDiagnostic(APPLE_PRONUNCIATION_DIAGNOSTIC_TAG, message)
 }
 
+internal inline fun AppleLyricsSupplementHooks.reportApplePronunciationRuntimeDiagnosticLazy(
+    stage: String,
+    songId: String? = currentAppleLyricsSongId,
+    dedupeKey: String = stage,
+    details: () -> String,
+) {
+    if (!AppleProviderEnvironment.diagnosticsEnabled || !runtime.isAttached) return
+    val normalizedSongId = songId?.takeIf(String::isNotBlank) ?: "unknown"
+    if (!pronunciationDiagnostics.markRuntimeReported(normalizedSongId, dedupeKey)) {
+        return
+    }
+    val message = "stage=$stage, id=$normalizedSongId, ${details()}"
+    Log.i(APPLE_PRONUNCIATION_DIAGNOSTIC_TAG, message)
+    AppleProviderEnvironment.reportDiagnostic(APPLE_PRONUNCIATION_DIAGNOSTIC_TAG, message)
+}
+
 private const val APPLE_PRONUNCIATION_DIAGNOSTIC_TAG = "ApplePronunciationDiag"
 
 private fun AppleLyricsSupplementHooks.logApplePronunciationLineBinding(
@@ -497,6 +712,7 @@ private fun AppleLyricsSupplementHooks.logApplePronunciationWordBinding(
     officialPronunciation: String?,
     onlinePronunciation: String?,
 ) {
+    if (!AppleProviderEnvironment.diagnosticsEnabled) return
     val context = diagnostics.currentBindingContext() ?: return
     val begin = line?.let {
         runCatching {
@@ -505,6 +721,11 @@ private fun AppleLyricsSupplementHooks.logApplePronunciationWordBinding(
             .getOrNull()
             ?.toLong()
     }
+    val resolvedSize = nativeVectorSize(resolvedWords)
+    val songId = context.songId?.takeIf(String::isNotBlank) ?: "unknown"
+    val dedupeKey = "words:${context.methodName}:${context.position}:$begin:" +
+        "$methodName:$wordTrack:$resolvedSize"
+    if (pronunciationDiagnostics.hasBindingReported(songId, dedupeKey)) return
     val alignment = if (wordTrack == ApplePronunciationWordTrack.OFFICIAL) {
         debugAppleOfficialPronunciationAlignment(
             line = line,
@@ -518,12 +739,11 @@ private fun AppleLyricsSupplementHooks.logApplePronunciationWordBinding(
         context = context,
         details = "getter=$methodName, begin=$begin, track=$wordTrack, " +
             "originalWords=${nativeVectorSize(originalWords)}, " +
-            "resolvedWords=${nativeVectorSize(resolvedWords)}, " +
+            "resolvedWords=$resolvedSize, " +
             "officialChars=${officialPronunciation.orEmpty().length}, " +
             "onlineChars=${onlinePronunciation.orEmpty().length}, " +
             "alignment=$alignment",
-        dedupeKey = "words:${context.methodName}:${context.position}:$begin:" +
-            "$methodName:$wordTrack:${nativeVectorSize(resolvedWords)}",
+        dedupeKey = dedupeKey,
     )
 }
 
@@ -544,26 +764,20 @@ private fun AppleLyricsSupplementHooks.dropPreviousWordCacheWhenBeginsRepeat(
 ): Array<Any?>? {
     val cache = args.getOrNull(1) as? Map<*, *>
     if (cache.isNullOrEmpty()) return null
-    val begins = AppleLyricTextTransform.withRawReads {
-        nativeVectorItems(args.firstOrNull(), limit = MAX_WORD_BEGIN_SCAN).map { word ->
-            runCatching {
-                (lyricsNativeCall(word, AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD) as Number)
-                    .toInt()
-            }.getOrDefault(-1)
-        }
-    }
-    if (!ApplePronunciationPolicy.hasSharedWordBegin(begins)) return null
+    val vector = args.firstOrNull()
+    if (!hasSharedNativeWordBegin(vector, limit = MAX_WORD_BEGIN_SCAN)) return null
     if (AppleProviderEnvironment.diagnosticsEnabled) {
         ProviderLogger.diagnostic(
             "Apple Music 逐词行含相同起点的词，本次不复用上次视图: " +
                 "method=${method.name}/${method.parameterCount}, song=$currentAppleLyricsSongId, " +
-                "words=${begins.size}, cacheKeys=${cache.size}"
+                "words=${nativeVectorSize(vector)}, cacheKeys=${cache.size}"
         )
     }
     return args.toTypedArray().also { it[1] = null }
 }
 
 private const val MAX_WORD_BEGIN_SCAN = 256
+private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
 
 /**
  * Diagnostics only. Apple's row builder looks the previous bind up by word begin while storing by
@@ -576,7 +790,9 @@ private fun AppleLyricsSupplementHooks.diagnoseApplePronunciationWordBuilderInpu
 ) {
     val cacheMap = args.getOrNull(1) as? Map<*, *>
     if (cacheMap.isNullOrEmpty()) return
-    val words = debugAppleWordTimings(args.firstOrNull())
+    val vector = args.firstOrNull()
+    if (!hasDuplicateNativeWordBeginOrId(vector, limit = 32)) return
+    val words = debugAppleWordTimings(vector)
     val cacheKeys = cacheMap.keys
     val duplicateBegins = words.groupBy { it.begin }.filterValues { it.size > 1 }
     val duplicateIds = words.groupBy { it.wordId }.filterValues { it.size > 1 }
@@ -648,7 +864,7 @@ private fun AppleLyricsSupplementHooks.debugAppleWordTimings(vector: Any?): List
                         ) as? String
                         )
                         .orEmpty()
-                        .replace(Regex("\\s+"), " ")
+                        .replace(WHITESPACE_COLLAPSE_REGEX, " ")
                         .trim()
                         .take(24),
                 )
@@ -703,9 +919,15 @@ private fun AppleLyricsSupplementHooks.nativeLineDiagnosticDetails(
 private fun AppleLyricsSupplementHooks.applePronunciationRenderArgumentSummary(args: List<Any?>): String =
     args.mapIndexedNotNull { index, value ->
         val resourceId = (value as? Number)?.toInt() ?: return@mapIndexedNotNull null
-        val resourceName = runCatching {
-            application.resources.getResourceEntryName(resourceId)
-        }.getOrNull()
+        // 仅合法 Android 资源包段（>= 0x01xxxxxx，如 0x7fxxxxxx / 0x01xxxxxx）才查资源名，
+        // 避免把 lineId（0x00000009 等）传给 getResourceEntryName 触发 AssetManager 异常与日志刷屏。
+        val resourceName = if ((resourceId ushr 24) >= 0x01) {
+            runCatching {
+                application.resources.getResourceEntryName(resourceId)
+            }.getOrNull()
+        } else {
+            null
+        }
         "$index=$resourceId${resourceName?.let { ":$it" }.orEmpty()}"
     }.joinToString(prefix = "[", postfix = "]")
 

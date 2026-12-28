@@ -9,9 +9,15 @@ package com.juren233.hle.providers.applemusic.xposed
 import android.graphics.Typeface
 import android.text.TextPaint
 import android.widget.TextView
+import com.juren233.hyperlyricsenhanced.common.lyric.AppleSystemFontWeightPolicy
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+
+internal data class AppleLyricsMeasurementFontContext(
+    val text: String,
+    val usesCjkFallback: Boolean,
+)
 
 internal data class AppleSystemFontTextViewState(
     val originalTypeface: Typeface,
@@ -19,6 +25,10 @@ internal data class AppleSystemFontTextViewState(
     val italic: Boolean,
     val originalStyle: Int,
     val appliedTypeface: Typeface? = null,
+    val appliedMode: AppleSystemFontWeightPolicy.FontMode? = null,
+    val appliedScale: Int = -1,
+    val appliedTextSizeBits: Int = 0,
+    val appliedUsesCjk: Boolean = false,
 )
 
 internal data class AppleSystemFontTemplateFieldPath(

@@ -137,15 +137,32 @@ internal fun AppleSystemFontHooks.hookAppleLyricsWordFontMeasurement(
                     executable = method,
                     enter = enter@{ chain ->
                         if (isAppleLyricsWordMeasurementDormant()) return@enter false
-                        val measurementText = nativeRawWordVectorText(
-                            chain.args.firstOrNull()
+                        val needCjkCheck = !isFollowSystemFontEnabled()
+                        // kka.Y(LyricsWordVector, String lineText, FlexboxLayout, int) 已直接传入完整行文本，
+                        // 复用 args[1] 可彻底省去对全部拉丁发音词的 LyricsWordVector 反射与 native getHtmlLineText() 遍历。
+                        val directLineText = (chain.args.getOrNull(1) as? String)
+                            ?.takeIf(AppleSystemFontWeightPolicy::shouldReplaceTextContent)
+                        val measurementText = directLineText ?: sampleRawWordVectorFontText(
+                            chain.args.firstOrNull(),
+                            needCjkCheck,
                         )?.takeIf(
                             AppleSystemFontWeightPolicy::shouldReplaceTextContent
                         ) ?: return@enter false
-                        appleSystemFontLyricsMeasurementTexts.push(measurementText)
+                        val usesCjkFallback = if (needCjkCheck) {
+                            AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(measurementText)
+                        } else {
+                            false
+                        }
+                        appleSystemFontLyricsMeasurementTexts.push(
+                            AppleLyricsMeasurementFontContext(
+                                text = measurementText,
+                                usesCjkFallback = usesCjkFallback,
+                            ),
+                        )
                         applyAppleLyricsTemplateFontsForMeasurement(
                             adapter = chain.thisObject,
                             sampleText = measurementText,
+                            usesCjkOverride = usesCjkFallback,
                         )
                         true
                     },
@@ -165,7 +182,11 @@ internal fun AppleSystemFontHooks.hookAppleLyricsMeasureTextDiagnostics(
     installedHooks: MutableList<String>,
     failedHooks: MutableList<String>,
 ) {
-    if (!AppleProviderEnvironment.diagnosticsEnabled) return
+    if (!AppleProviderEnvironment.diagnosticsEnabled ||
+        !AppleSystemFontHooks.ENABLE_VERBOSE_FRAMEWORK_DIAGNOSTICS
+    ) {
+        return
+    }
     runCatching {
         val measureText = Paint::class.java.getDeclaredMethod(
             "measureText",
@@ -175,7 +196,12 @@ internal fun AppleSystemFontHooks.hookAppleLyricsMeasureTextDiagnostics(
             if (appleSystemFontLyricsMeasureDiagnosticGuard.isActive) {
                 return@installHook
             }
-            val lineText = appleSystemFontLyricsMeasurementTexts.current
+            if (appleSystemFontLyricsMeasureBaselineKeys.size >= 256 &&
+                appleSystemFontLyricsMeasureDiagnosticKeys.size >= 256
+            ) {
+                return@installHook
+            }
+            val lineText = appleSystemFontLyricsMeasurementTexts.current?.text
                 ?: return@installHook
             val measuredText = chain.args.firstOrNull() as? String
                 ?: return@installHook
@@ -261,7 +287,11 @@ internal fun AppleSystemFontHooks.hookAppleLyricsGradientDiagnostics(
     installedHooks: MutableList<String>,
     failedHooks: MutableList<String>,
 ) {
-    if (!AppleProviderEnvironment.diagnosticsEnabled) return
+    if (!AppleProviderEnvironment.diagnosticsEnabled ||
+        !AppleSystemFontHooks.ENABLE_VERBOSE_FRAMEWORK_DIAGNOSTICS
+    ) {
+        return
+    }
 
     runCatching {
         val getAnimatedFraction = ValueAnimator::class.java.getDeclaredMethod(
@@ -384,6 +414,7 @@ private fun AppleSystemFontHooks.isAppleLyricsWordMeasurementDormant(): Boolean 
 internal fun AppleSystemFontHooks.applyAppleLyricsTemplateFontsForMeasurement(
     adapter: Any?,
     sampleText: String,
+    usesCjkOverride: Boolean? = null,
 ) {
     adapter ?: return
     val paths = appleSystemFontLyricsTemplateFieldPaths.getOrPut(adapter.javaClass) {
@@ -398,6 +429,7 @@ internal fun AppleSystemFontHooks.applyAppleLyricsTemplateFontsForMeasurement(
             textOverride = sampleText,
             stage = "lyrics_word_template_measure",
             requestLayout = false,
+            usesCjkOverride = usesCjkOverride,
         )
         applied += 1
     }

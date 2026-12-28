@@ -197,6 +197,9 @@ internal class AppleLyricsSupplementHooks(
             preferences = preferences,
             currentSongId = ::currentSongId,
             nativeRawWordVectorText = { nativeRawWordVectorText(it) },
+            sampleRawWordVectorFontText = { vector, needCjkCheck ->
+                sampleRawWordVectorFontText(vector, needCjkCheck)
+            },
             currentPlaybackPositionMs = { appleLyricsCurrentPlaybackPositionMs() },
         )
     }
@@ -216,6 +219,11 @@ internal class AppleLyricsSupplementHooks(
             blurHooks = { blurHooks },
             currentFragment = { presentationBinding.fragment() },
             currentSongId = ::currentSongId,
+            onCjkHighlightToggled = {
+                if (PreferencesMonitor.isPronunciationSelected()) {
+                    refreshAppleLyricsDisplay()
+                }
+            },
         )
     }
     internal val diagnostics by lazy {
@@ -631,6 +639,9 @@ internal class AppleLyricsSupplementHooks(
 
 
     fun refreshAppleLyricsDisplay() {
+        AppleNativeLyricTextCache.invalidate()
+        pronunciationState.clearLineDecisions()
+        AppleHideMandarinPronunciationCache.invalidate()
         mainHandler.post {
             val method = appleLyricsLoadMethod ?: return@post
             val binding = playbackBinding.snapshot()

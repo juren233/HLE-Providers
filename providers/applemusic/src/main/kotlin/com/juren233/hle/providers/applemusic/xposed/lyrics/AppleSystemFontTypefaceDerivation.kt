@@ -270,13 +270,14 @@ internal fun AppleSystemFontHooks.createAppleWeightAdjustedTypeface(
     textView: TextView? = null,
     text: CharSequence? = textView?.text,
     textSizePx: Float? = textView?.textSize,
+    usesCjkOverride: Boolean? = null,
 ): Typeface {
     val semanticWeight = AppleSystemFontWeightPolicy.semanticWeight(
         reportedWeight = requestedWeight,
         isBold = original.isBold,
     )
     val effectiveWeight = mappedAppleSystemFontWeight(semanticWeight)
-    val usesCjkFallback = AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(
+    val usesCjkFallback = usesCjkOverride ?: AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(
         text,
     )
     // 资源文件派生仅用于 OS4（Android 17）回归环境；OS3 必须保持已验收的
@@ -289,6 +290,7 @@ internal fun AppleSystemFontHooks.createAppleWeightAdjustedTypeface(
             text = text,
             textSizePx = textSizePx,
             semanticWeight = semanticWeight,
+            usesCjkOverride = usesCjkFallback,
         )
     } else {
         null
@@ -358,6 +360,7 @@ internal fun AppleSystemFontHooks.createAppleTypefaceFromResourceFile(
     text: CharSequence?,
     textSizePx: Float?,
     semanticWeight: Int,
+    usesCjkOverride: Boolean? = null,
 ): Typeface? {
     val resources = application.resources
     val packageName = application.packageName
@@ -367,7 +370,7 @@ internal fun AppleSystemFontHooks.createAppleTypefaceFromResourceFile(
         if (recorded != null) add(appleSystemFontFamilyFileName(recorded, resources, packageName, italic) ?: recorded)
         add(AppleSystemFontHooks.APPLE_SF_PRO_FONT_RESOURCE)
     }.distinct()
-    val usesCjkFallback = AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(text)
+    val usesCjkFallback = usesCjkOverride ?: AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(text)
     val cjkAxis = if (usesCjkFallback) {
         hyperOsFontWeightMethods?.let { methods ->
             @Suppress("DEPRECATION")
@@ -578,14 +581,8 @@ internal fun AppleSystemFontHooks.createAppleTypefaceWithSystemCjkFallback(
         semanticWeight = semanticWeight,
         textSizeSp = textSizeSp,
     ) ?: return null
-    val cacheKey = listOf(
-        System.identityHashCode(original),
-        effectiveSfProWeight,
-        semanticWeight,
-        cjkAxis,
-        italic,
-        methods.miuiFontPath,
-    ).joinToString(":")
+    val cacheKey = "${System.identityHashCode(original)}:$effectiveSfProWeight:" +
+        "$semanticWeight:$cjkAxis:$italic:${methods.miuiFontPath}"
     appleSystemFontCompositeCache[cacheKey]?.let { return it }
 
     return runCatching {
@@ -672,10 +669,13 @@ internal fun AppleSystemFontHooks.hyperOsCjkWeightAxis(
             if (hyperOsFontSettingsLastSyncedScale != scale) {
                 runCatching { methods.loadFontSettingMethod.invoke(null) }
                 runCatching { methods.fontScaleField.setInt(null, scale) }
+                hyperOsCjkWeightAxisCache.clear()
                 hyperOsFontSettingsLastSyncedScale = scale
             }
         }
     }
+    val cacheKey = (semanticWeight.toLong() shl 32) or (textSizeSp.toRawBits().toLong() and 0xFFFFFFFFL)
+    hyperOsCjkWeightAxisCache[cacheKey]?.let { return it }
     return runCatching {
         val weightIndex = methods.getWeightIdxMethod.invoke(
             null,
@@ -683,12 +683,17 @@ internal fun AppleSystemFontHooks.hyperOsCjkWeightAxis(
             false,
             methods.miuiFontType,
         ) as Int
-        methods.getScaleWghtMethod.invoke(
+        (methods.getScaleWghtMethod.invoke(
             null,
             weightIndex,
             textSizeSp,
             methods.miuiFontType,
-        ) as Int
+        ) as Int).also { resolved ->
+            if (hyperOsCjkWeightAxisCache.size >= 256) {
+                hyperOsCjkWeightAxisCache.clear()
+            }
+            hyperOsCjkWeightAxisCache[cacheKey] = resolved
+        }
     }.onFailure { throwable ->
         if (AppleProviderEnvironment.diagnosticsEnabled) {
             val traceKey = "cjk_fallback_axis:${throwable.javaClass.name}"

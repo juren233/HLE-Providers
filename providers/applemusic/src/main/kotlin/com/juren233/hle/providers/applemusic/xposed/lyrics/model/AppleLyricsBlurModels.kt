@@ -31,4 +31,11 @@ internal data class AppleLyricsBlurRuntimeState(
     var currentBlurRadius: Float = 0f,
     var targetBlurRadius: Float = 0f,
     var blurAnimator: ValueAnimator? = null,
+    var viewCacheConfigured: Boolean = false,
+    var pendingIdlePrefetch: Runnable? = null,
+    var prefetchedAdapterRef: WeakReference<Any>? = null,
+    var prefetchedLyricsIdentity: Int = 0,
+    var prefetchedItemCount: Int = -1,
+    var prefetchedPositions: MutableSet<Int> = HashSet(),
+    var idlePrefetchAnimatorRetries: Int = 0,
 )

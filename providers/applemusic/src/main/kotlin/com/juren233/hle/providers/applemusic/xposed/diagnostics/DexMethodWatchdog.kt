@@ -104,32 +104,33 @@ internal class DexMethodWatchdog(
 
     fun validation(cacheKey: String, valid: Boolean, detail: String?) {
         val state = states[cacheKey] ?: return
-        val events = synchronized(state) {
+        var firstEvent: DexWatchdogEvent? = null
+        var secondEvent: DexWatchdogEvent? = null
+        synchronized(state) {
             state.validationCount += 1L
             val firstProbe = !state.firstProbeRecorded
-            state.firstProbeRecorded = true
             val firstValid = valid && !state.validObserved
-            if (valid) state.validObserved = true
             val firstInvalid = !valid && !state.firstInvalidRecorded
-            if (!valid) state.firstInvalidRecorded = true
-            buildList {
-                if (firstProbe) {
-                    add(
-                        state.event(
-                            stage = "firstProbe",
-                            result = if (valid) "valid" else "invalid",
-                            detail = detail,
-                        ),
-                    )
-                }
-                if (firstValid) {
-                    add(state.event(stage = "firstValid", result = "valid", detail = detail))
-                } else if (firstInvalid && !firstProbe) {
-                    add(state.event(stage = "firstInvalid", result = "invalid", detail = detail))
-                }
+            if (!firstProbe && !firstValid && !firstInvalid) {
+                return
+            }
+            state.firstProbeRecorded = true
+            if (valid) state.validObserved = true else state.firstInvalidRecorded = true
+            if (firstProbe) {
+                firstEvent = state.event(
+                    stage = "firstProbe",
+                    result = if (valid) "valid" else "invalid",
+                    detail = detail,
+                )
+            }
+            if (firstValid) {
+                secondEvent = state.event(stage = "firstValid", result = "valid", detail = detail)
+            } else if (firstInvalid && !firstProbe) {
+                secondEvent = state.event(stage = "firstInvalid", result = "invalid", detail = detail)
             }
         }
-        events.forEach(emit)
+        firstEvent?.let(emit)
+        secondEvent?.let(emit)
     }
 
     fun timeout(cacheKey: String) = update(cacheKey) { state ->

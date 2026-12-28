@@ -12,6 +12,7 @@ import com.juren233.hle.providers.applemusic.xposed.diagnostics.DexWatchdogEvent
 import java.lang.reflect.Executable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -20,6 +21,7 @@ import java.util.concurrent.TimeUnit
 internal object AppleMusicDexKitWatchdog {
     private const val TIMEOUT_MS = 30_000L
     private const val MAX_DETAIL_LENGTH = 256
+    private val EMPTY_KEYS = emptyArray<String>()
 
     private val watchdog = if (AppleProviderEnvironment.diagnosticsEnabled) {
         DexMethodWatchdog(::logEvent)
@@ -36,6 +38,63 @@ internal object AppleMusicDexKitWatchdog {
     private val executableKeys = ConcurrentHashMap<String, MutableSet<String>>()
     private val classKeys = ConcurrentHashMap<String, MutableSet<String>>()
     private val methodRecoveries = ConcurrentHashMap<String, MethodRecovery>()
+    private val registryVersion = AtomicInteger(0)
+
+    /**
+     * 按 Hook 目标在安装期预绑定的零分配句柄：非 DexKit Hook 在热路径只做一次 volatile 版本号
+     * 比较与空数组判零，彻底消除每次回调的 `Executable.toGenericString()` 反射与 `buildSet` 分配。
+     */
+    internal class ExecutableBinding(
+        private val executable: Executable,
+    ) {
+        @Volatile
+        private var cachedVersion: Int = -1
+
+        @Volatile
+        private var cachedKeys: Array<String> = EMPTY_KEYS
+
+        private fun resolvedKeys(): Array<String> {
+            val currentVersion = registryVersion.get()
+            if (cachedVersion == currentVersion) return cachedKeys
+            val keys = keysFor(executable)
+            val snapshot = if (keys.isEmpty()) EMPTY_KEYS else keys.toTypedArray()
+            cachedKeys = snapshot
+            cachedVersion = currentVersion
+            return snapshot
+        }
+
+        fun onCallback() {
+            val activeWatchdog = watchdog ?: return
+            val keys = resolvedKeys()
+            for (index in keys.indices) {
+                activeWatchdog.callback(keys[index])
+            }
+        }
+
+        fun onValidationSuccess(detail: String) {
+            val activeWatchdog = watchdog ?: return
+            val keys = resolvedKeys()
+            for (index in keys.indices) {
+                activeWatchdog.validation(keys[index], true, detail)
+            }
+        }
+
+        fun onValidationFailure(detail: String) {
+            val activeWatchdog = watchdog
+            val keys = resolvedKeys()
+            if (activeWatchdog != null && keys.isNotEmpty()) {
+                val bounded = detail.take(MAX_DETAIL_LENGTH)
+                for (index in keys.indices) {
+                    activeWatchdog.validation(keys[index], false, bounded)
+                }
+            }
+            methodRecoveries[methodKey(executable)]
+                ?.takeIf { recovery -> recovery.invalidated.compareAndSet(false, true) }
+                ?.invalidate("first_invalid: $detail")
+        }
+    }
+
+    fun bind(executable: Executable): ExecutableBinding = ExecutableBinding(executable)
 
     fun resolvedMethod(
         hookPoint: AppleMusicHookPoint,
@@ -54,6 +113,7 @@ internal object AppleMusicDexKitWatchdog {
         )
         executableKeys.computeIfAbsent(methodKey(method)) { ConcurrentHashMap.newKeySet() }
             .add(cacheKey)
+        registryVersion.incrementAndGet()
     }
 
     fun resolvedClass(
@@ -74,6 +134,7 @@ internal object AppleMusicDexKitWatchdog {
         )
         classKeys.computeIfAbsent(clazz.name) { ConcurrentHashMap.newKeySet() }
             .add(cacheKey)
+        registryVersion.incrementAndGet()
     }
 
     fun hookInstalled(executable: Executable) {

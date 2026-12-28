@@ -40,6 +40,7 @@ internal object AppleMainThreadCost {
     }
 
     private val frames = ArrayDeque<Frame>()
+    private val framePool = ArrayDeque<Frame>(16)
     private val entries = HashMap<String, Entry>()
     private var windowStartMs = 0L
     private var hookNs = 0L
@@ -70,7 +71,11 @@ internal object AppleMainThreadCost {
     /** 主线程 Hook 回调入口；返回 null 表示不在主线程或未开启。 */
     fun enterHook(): Any? {
         if (!isEnabled) return null
-        val frame = Frame()
+        val frame = framePool.removeLastOrNull()?.apply {
+            proceedNs = 0L
+            childNs = 0L
+            inProceed = false
+        } ?: Frame()
         frames.addLast(frame)
         return frame
     }
@@ -93,8 +98,9 @@ internal object AppleMainThreadCost {
         frames.lastOrNull()?.let { parent ->
             if (!parent.inProceed) parent.childNs += totalNs - frame.proceedNs
         }
+        if (framePool.size < 32) framePool.addLast(frame)
         hookNs += selfNs
-        record("hook:$key", selfNs)
+        record(if (key.startsWith("hook:")) key else "hook:$key", selfNs)
     }
 
     /** 主线程上某段代码的含内部耗时，记为 `sec:<key>`，不参与 Hook 自身耗时的扣除。 */

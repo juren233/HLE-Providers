@@ -19,12 +19,16 @@ import android.graphics.PorterDuff
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.os.Build
+import android.text.Layout
 import android.text.TextPaint
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import com.juren233.hle.providers.applemusic.xposed.internal.WeakIdentityMap
 import com.juren233.hyperlyricsenhanced.common.lyric.CjkLyricsHighlightPolicy
+import java.lang.ref.WeakReference
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.round
@@ -45,9 +49,22 @@ import kotlin.math.roundToInt
 internal class AppleLyricsHighlightHdrRenderer {
 
     data class FlexboxMaskSnapshot(
-        val rect: Rect,
-        val colors: IntArray?,
-        val positions: FloatArray?,
+        var rect: Rect,
+        var colors: IntArray?,
+        var positions: FloatArray?,
+    )
+
+    private class BoundWordGlyphCache(
+        var layoutRef: WeakReference<Layout>,
+        var textSizeBits: Int,
+        var typefaceRef: WeakReference<Typeface>?,
+        var fakeBold: Boolean,
+        var skewXBits: Int,
+        var letterSpacingBits: Int,
+        var fontFeatureSettings: String?,
+        var paintFlags: Int,
+        var hdrRatioBits: Int,
+        var glyph: CachedHdrGlyph,
     )
 
     private data class GlyphCacheKey(
@@ -78,6 +95,19 @@ internal class AppleLyricsHighlightHdrRenderer {
             eldest: MutableMap.MutableEntry<GlyphCacheKey, CachedHdrGlyph>?,
         ): Boolean = size > MAX_GLYPH_CACHE_ENTRIES
     }
+    private val wordGlyphBindings = WeakIdentityMap<TextView, BoundWordGlyphCache>()
+
+    /** 当前词采样参数（主线程绘制期间复用，消除每词每帧 Kotlin 闭包分配）。 */
+    private var curViewLeftInFlex: Float = 0f
+    private var curLocalPivotX: Float = 0f
+    private var curFlexScaleX: Float = 1f
+    private var curFlexboxW: Float = 1f
+    private var curMask: FlexboxMaskSnapshot? = null
+    private var curIsCjkGlow: Boolean = false
+    private var curCjkState: AppleLyricsCjkHighlightEngine.SlotFrameState? = null
+    private var curPositionMs: Double = 0.0
+    private var curNativeEnv: Float = 0f
+    private var curViewAlphaFactor: Float = 1f
 
     private val rasterPaint = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     private val hdrBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -88,15 +118,22 @@ internal class AppleLyricsHighlightHdrRenderer {
     private val hdrMaskPositions = FloatArray(HDR_GRADIENT_STOPS) { idx ->
         idx.toFloat() / (HDR_GRADIENT_STOPS - 1)
     }
+    private val hdrVertFadeColors = IntArray(HDR_VERTICAL_FADE_STOPS)
+    private val hdrVertFadePositions = FloatArray(HDR_VERTICAL_FADE_STOPS) { idx ->
+        idx.toFloat() / (HDR_VERTICAL_FADE_STOPS - 1)
+    }
     private val tmpBounds = Rect()
     private val dstRect = RectF()
     private val viewMatrix = Matrix()
     private val tmpPoint = FloatArray(2)
+    private val tmpTopPoint = FloatArray(2)
+    private val tmpBottomPoint = FloatArray(2)
     private val tmpFlexPos = FloatArray(2)
 
     fun clearCache() {
         // 不对已缓存位图同步 recycle()，避免硬件 DisplayList 异步上传期间访问已回收位图。
         glyphCache.clear()
+        wordGlyphBindings.clear()
     }
 
     /**
@@ -112,7 +149,8 @@ internal class AppleLyricsHighlightHdrRenderer {
         cjkStatesByView: Map<View, AppleLyricsCjkHighlightEngine.SlotFrameState>?,
         positionMs: Double,
         hdrRatio: Float,
-        fadeSizes: Rect?,
+        verticalFadeSpec: AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec?,
+        occluderRectsInContainer: List<RectF>? = null,
         canvasOffsetX: Float = 0f,
         canvasOffsetY: Float = 0f,
         extraAlphaMultiplier: Float = 1f,
@@ -131,18 +169,15 @@ internal class AppleLyricsHighlightHdrRenderer {
             return 0
         }
 
-        val topFadePx = fadeSizes?.top ?: 0
-        val bottomFadePx = fadeSizes?.bottom ?: 0
         var drawCalls = 0
 
-        for (wordView in foregroundWordViews) {
+        for (i in foregroundWordViews.indices) {
+            val wordView = foregroundWordViews[i]
             if (wordView.visibility != View.VISIBLE || wordView.alpha <= 0.01f) continue
             val layout = wordView.layout ?: continue
             if (layout.lineCount <= 0) continue
             val rawText = layout.text ?: continue
             if (rawText.isEmpty()) continue
-            val textStr = rawText.toString()
-            if (textStr.isBlank()) continue
 
             val cjkState = cjkStatesByView?.get(wordView)
             val isCjkGlow = cjkState != null && cjkState.emphasizedCjk
@@ -168,13 +203,6 @@ internal class AppleLyricsHighlightHdrRenderer {
             if (centerYInContainer < -wordView.height || centerYInContainer > containerH + wordView.height) {
                 continue
             }
-            val edgeFade = AppleLyricsCjkHighlightEngine.computeVerticalEdgeFade(
-                centerYInContainer = centerYInContainer,
-                containerHeight = containerH,
-                topFadePx = topFadePx,
-                bottomFadePx = bottomFadePx,
-            )
-            if (edgeFade <= 0.004f) continue
 
             val textOriginX = wordView.compoundPaddingLeft + layout.getLineLeft(0)
             val textBaselineY = (wordView.extendedPaddingTop + layout.getLineBaseline(0)).toFloat()
@@ -182,13 +210,7 @@ internal class AppleLyricsHighlightHdrRenderer {
                 .coerceAtLeast(wordView.width.toFloat() - wordView.compoundPaddingLeft - wordView.compoundPaddingRight)
                 .coerceAtLeast(1f)
 
-            // 定位当前 wordView 在 flexbox 坐标系中的位置，用于匹配对应的原生水平扫字遮罩。
-            if (!computePositionInAncestor(wordView, flexbox, tmpFlexPos)) continue
-            val viewLeftInFlex = tmpFlexPos[0]
-            val viewCenterYInFlex = tmpFlexPos[1] + wordView.height * 0.5f
-            val mask = findMaskForY(flexboxMasks, viewCenterYInFlex)
-
-            val cached = getOrRasterizeHdrGlyph(textStr, wordView.paint, hdrRatio) ?: continue
+            val cached = getOrRasterizeWordHdrGlyph(wordView, layout, rawText, wordView.paint, hdrRatio) ?: continue
             val dstLeft = textOriginX + cached.offsetLeftFromTextOrigin
             val dstTop = textBaselineY + cached.offsetTopFromBaseline
             dstRect.set(
@@ -198,54 +220,81 @@ internal class AppleLyricsHighlightHdrRenderer {
                 dstTop + cached.logicalHeight,
             )
 
-            val viewAlphaFactor = wordView.alpha.coerceIn(0f, 1f) * edgeFade * extraAlphaMultiplier.coerceIn(0f, 1f)
-            val flexScaleX = wordView.scaleX.coerceAtLeast(0.01f)
-            val localLeft = textOriginX
-            val localRight = textOriginX + textAdvanceW
-            val localPivotX = wordView.pivotX
-
-            fun localXToFlexboxX(localX: Float): Float =
-                viewLeftInFlex + localPivotX + (localX - localPivotX) * flexScaleX
-
-            fun alphaAtLocalX(localX: Float): Int {
-                val flexX = localXToFlexboxX(localX)
-                val maskBrightness = if (mask != null) {
-                    AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
-                        xInFlexbox = flexX,
-                        flexboxWidth = flexboxW,
-                        colors = mask.colors,
-                        positions = mask.positions,
-                    )
-                } else {
-                    1f
-                }
-                if (maskBrightness <= 0.004f) return 0
-                val glowEnv = if (isCjkGlow) {
-                    val state = cjkState!!
-                    val runW = (state.runDstRight - state.runDstLeft).coerceAtLeast(0.5f)
-                    val normInRun = ((flexX - state.runDstLeft) / runW).coerceIn(0f, 1f)
-                    CjkLyricsHighlightPolicy.highlightSpatialFactor(
-                        beginMs = state.runBeginMs,
-                        endMs = state.runEndMs,
-                        normX = normInRun,
-                        positionMs = positionMs,
-                        isRtl = state.isRtl,
-                        fadeStartMs = state.runFadeStartMs,
-                        fadeEndMs = state.runFadeEndMs,
-                    )
-                } else {
-                    nativeEnv
-                }
-                return (255f * maskBrightness * glowEnv * viewAlphaFactor)
-                    .roundToInt()
-                    .coerceIn(0, 255)
+            // 将字形顶边与底边映射到 AlphaGradientFrameLayout 坐标系，精确采样原生多段上下渐隐。
+            val dstCenterX = dstRect.centerX()
+            tmpTopPoint[0] = dstCenterX
+            tmpTopPoint[1] = dstRect.top
+            tmpBottomPoint[0] = dstCenterX
+            tmpBottomPoint[1] = dstRect.bottom
+            viewMatrix.mapPoints(tmpTopPoint)
+            viewMatrix.mapPoints(tmpBottomPoint)
+            val glyphTopYInContainer = tmpTopPoint[1]
+            val glyphBottomYInContainer = tmpBottomPoint[1]
+            if (maxOf(glyphTopYInContainer, glyphBottomYInContainer) <= 0f ||
+                minOf(glyphTopYInContainer, glyphBottomYInContainer) >= containerH
+            ) {
+                continue
             }
 
-            val a0 = alphaAtLocalX(localLeft)
-            val a25 = alphaAtLocalX(localLeft + textAdvanceW * 0.25f)
-            val aMid = alphaAtLocalX(localLeft + textAdvanceW * 0.5f)
-            val a75 = alphaAtLocalX(localLeft + textAdvanceW * 0.75f)
-            val a1 = alphaAtLocalX(localRight)
+            val v0: Float
+            val v25: Float
+            val vMid: Float
+            val v75: Float
+            val v100: Float
+            if (verticalFadeSpec != null) {
+                v0 = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(glyphTopYInContainer, verticalFadeSpec)
+                v25 = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(
+                    glyphTopYInContainer + (glyphBottomYInContainer - glyphTopYInContainer) * 0.25f,
+                    verticalFadeSpec,
+                )
+                vMid = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(
+                    (glyphTopYInContainer + glyphBottomYInContainer) * 0.5f,
+                    verticalFadeSpec,
+                )
+                v75 = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(
+                    glyphTopYInContainer + (glyphBottomYInContainer - glyphTopYInContainer) * 0.75f,
+                    verticalFadeSpec,
+                )
+                v100 = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(glyphBottomYInContainer, verticalFadeSpec)
+            } else {
+                v0 = 1f
+                v25 = 1f
+                vMid = 1f
+                v75 = 1f
+                v100 = 1f
+            }
+            val vMax = maxOf(v0, v25, vMid, v75, v100)
+            val vMin = minOf(v0, v25, vMid, v75, v100)
+            if (vMax <= 0.004f) continue
+            val useVerticalGradient = verticalFadeSpec != null &&
+                (vMax - vMin) > VERTICAL_FADE_GRADIENT_TOLERANCE &&
+                cached.hdrShader != null
+
+            // 定位当前 wordView 在 flexbox 坐标系中的位置，用于匹配对应的原生水平扫字遮罩。
+            if (!computePositionInAncestor(wordView, flexbox, tmpFlexPos)) continue
+            val viewLeftInFlex = tmpFlexPos[0]
+            val viewCenterYInFlex = tmpFlexPos[1] + wordView.height * 0.5f
+            val mask = findMaskForY(flexboxMasks, viewCenterYInFlex)
+
+            val localLeft = textOriginX
+            val localRight = textOriginX + textAdvanceW
+            curViewLeftInFlex = viewLeftInFlex
+            curLocalPivotX = wordView.pivotX
+            curFlexScaleX = wordView.scaleX.coerceAtLeast(0.01f)
+            curFlexboxW = flexboxW
+            curMask = mask
+            curIsCjkGlow = isCjkGlow
+            curCjkState = cjkState
+            curPositionMs = positionMs
+            curNativeEnv = nativeEnv
+            val scalarEdgeFade = if (useVerticalGradient) 1f else vMid
+            curViewAlphaFactor = wordView.alpha.coerceIn(0f, 1f) * scalarEdgeFade * extraAlphaMultiplier.coerceIn(0f, 1f)
+
+            val a0 = computeCurrentWordAlphaAtLocalX(localLeft)
+            val a25 = computeCurrentWordAlphaAtLocalX(localLeft + textAdvanceW * 0.25f)
+            val aMid = computeCurrentWordAlphaAtLocalX(localLeft + textAdvanceW * 0.5f)
+            val a75 = computeCurrentWordAlphaAtLocalX(localLeft + textAdvanceW * 0.75f)
+            val a1 = computeCurrentWordAlphaAtLocalX(localRight)
             val aMin = minOf(a0, a25, aMid, a75, a1)
             val aMax = maxOf(a0, a25, aMid, a75, a1)
             if (aMax <= 1) continue
@@ -255,8 +304,14 @@ internal class AppleLyricsHighlightHdrRenderer {
                 canvas.translate(canvasOffsetX, canvasOffsetY)
             }
             canvas.clipRect(0f, 0f, containerW, containerH)
+            if (!occluderRectsInContainer.isNullOrEmpty()) {
+                for (oi in occluderRectsInContainer.indices) {
+                    canvas.clipOutRect(occluderRectsInContainer[oi])
+                }
+            }
             canvas.concat(viewMatrix)
-            if (aMax - aMin <= UNIFORM_ALPHA_TOLERANCE) {
+            val horizontalUniform = (aMax - aMin) <= UNIFORM_ALPHA_TOLERANCE
+            if (horizontalUniform && !useVerticalGradient) {
                 hdrBitmapPaint.alpha = aMid
                 canvas.drawBitmap(cached.hdrBitmap, null, dstRect, hdrBitmapPaint)
                 drawCalls++
@@ -266,34 +321,80 @@ internal class AppleLyricsHighlightHdrRenderer {
                     cached = cached,
                     localLeft = localLeft,
                     localRight = localRight,
-                    alphaAtLocalX = ::alphaAtLocalX,
+                    horizontalUniformAlpha = if (horizontalUniform) aMid else -1,
+                    verticalFadeSpec = if (useVerticalGradient) verticalFadeSpec else null,
+                    glyphTopYInContainer = glyphTopYInContainer,
+                    glyphBottomYInContainer = glyphBottomYInContainer,
                 )
             ) {
                 drawCalls++
             } else {
+                if (useVerticalGradient) {
+                    curViewAlphaFactor = wordView.alpha.coerceIn(0f, 1f) * vMid * extraAlphaMultiplier.coerceIn(0f, 1f)
+                }
                 drawCalls += drawSlicedHdrBitmap(
                     canvas = canvas,
                     hdrBmp = cached.hdrBitmap,
                     localLeft = localLeft,
                     localRight = localRight,
-                    alphaAtLocalX = ::alphaAtLocalX,
                 )
             }
             canvas.restore()
         }
+        curMask = null
+        curCjkState = null
         return drawCalls
+    }
+
+    private fun computeCurrentWordAlphaAtLocalX(localX: Float): Int {
+        val flexX = curViewLeftInFlex + curLocalPivotX + (localX - curLocalPivotX) * curFlexScaleX
+        val mask = curMask
+        val maskBrightness = if (mask != null) {
+            AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
+                xInFlexbox = flexX,
+                flexboxWidth = curFlexboxW,
+                colors = mask.colors,
+                positions = mask.positions,
+            )
+        } else {
+            1f
+        }
+        if (maskBrightness <= 0.004f) return 0
+        val glowEnv = if (curIsCjkGlow) {
+            val state = curCjkState!!
+            val runW = (state.runDstRight - state.runDstLeft).coerceAtLeast(0.5f)
+            val normInRun = ((flexX - state.runDstLeft) / runW).coerceIn(0f, 1f)
+            CjkLyricsHighlightPolicy.highlightSpatialFactor(
+                beginMs = state.runBeginMs,
+                endMs = state.runEndMs,
+                normX = normInRun,
+                positionMs = curPositionMs,
+                isRtl = state.isRtl,
+                fadeStartMs = state.runFadeStartMs,
+                fadeEndMs = state.runFadeEndMs,
+            )
+        } else {
+            curNativeEnv
+        }
+        return (255f * maskBrightness * glowEnv * curViewAlphaFactor)
+            .roundToInt()
+            .coerceIn(0, 255)
     }
 
     /**
      * 通过 `ComposeShader(BitmapShader(hdrBitmap), LinearGradient, PorterDuff.Mode.DST_IN)` 在单次 GPU
-     * `drawRect` 内逐物理像素连续调制 `DeferredGainmapShader` 扩展范围 HDR 输出（零 `saveLayer`、零竖条阶梯）。
+     * `drawRect` 内逐物理像素连续调制 `DeferredGainmapShader` 扩展范围 HDR 输出（零 `saveLayer`、零竖条阶梯）；
+     * 当字形跨过 `AlphaGradientFrameLayout` 上下淡出边界时，同步叠加纵向 `DST_IN` 渐变实现逐像素边缘渐隐。
      */
     private fun drawContinuousGradientHdrBitmap(
         canvas: Canvas,
         cached: CachedHdrGlyph,
         localLeft: Float,
         localRight: Float,
-        alphaAtLocalX: (Float) -> Int,
+        horizontalUniformAlpha: Int = -1,
+        verticalFadeSpec: AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec? = null,
+        glyphTopYInContainer: Float = 0f,
+        glyphBottomYInContainer: Float = 0f,
     ): Boolean {
         val hdrShader = cached.hdrShader ?: return false
         val bw = cached.hdrBitmap.width.toFloat()
@@ -302,29 +403,59 @@ internal class AppleLyricsHighlightHdrRenderer {
         if (bw <= 0f || bh <= 0f || advanceW <= 0.5f || dstRect.width() <= 0.5f || dstRect.height() <= 0.5f) {
             return false
         }
-        var maxStopAlpha = 0
-        for (i in 0 until HDR_GRADIENT_STOPS) {
-            val x = localLeft + advanceW * hdrMaskPositions[i]
-            val a = alphaAtLocalX(x).coerceIn(0, 255)
-            if (a > maxStopAlpha) maxStopAlpha = a
-            hdrMaskColors[i] = (a shl 24) or 0x00FFFFFF
-        }
-        if (maxStopAlpha <= 1) return true
         val sx = dstRect.width() / bw
         val sy = dstRect.height() / bh
-        val localGradLeft = (localLeft - dstRect.left) / sx
-        val localGradRight = (localRight - dstRect.left) / sx
-        if (localGradRight <= localGradLeft + 0.001f) return false
-        val maskGradient = LinearGradient(
-            localGradLeft,
-            0f,
-            localGradRight,
-            0f,
-            hdrMaskColors,
-            hdrMaskPositions,
-            Shader.TileMode.CLAMP,
-        )
-        hdrShaderPaint.shader = ComposeShader(hdrShader, maskGradient, PorterDuff.Mode.DST_IN)
+
+        var composedShader: Shader = hdrShader
+        if (horizontalUniformAlpha < 0) {
+            var maxStopAlpha = 0
+            for (i in 0 until HDR_GRADIENT_STOPS) {
+                val x = localLeft + advanceW * hdrMaskPositions[i]
+                val a = computeCurrentWordAlphaAtLocalX(x).coerceIn(0, 255)
+                if (a > maxStopAlpha) maxStopAlpha = a
+                hdrMaskColors[i] = (a shl 24) or 0x00FFFFFF
+            }
+            if (maxStopAlpha <= 1) return true
+            val localGradLeft = (localLeft - dstRect.left) / sx
+            val localGradRight = (localRight - dstRect.left) / sx
+            if (localGradRight <= localGradLeft + 0.001f) return false
+            val maskGradient = LinearGradient(
+                localGradLeft,
+                0f,
+                localGradRight,
+                0f,
+                hdrMaskColors,
+                hdrMaskPositions,
+                Shader.TileMode.CLAMP,
+            )
+            composedShader = ComposeShader(composedShader, maskGradient, PorterDuff.Mode.DST_IN)
+        }
+
+        if (verticalFadeSpec != null) {
+            val baseAlpha = if (horizontalUniformAlpha >= 0) horizontalUniformAlpha else 255
+            var maxVertAlpha = 0
+            val ySpan = glyphBottomYInContainer - glyphTopYInContainer
+            for (i in 0 until HDR_VERTICAL_FADE_STOPS) {
+                val y = glyphTopYInContainer + ySpan * hdrVertFadePositions[i]
+                val fade = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(y, verticalFadeSpec)
+                val a = (baseAlpha * fade).roundToInt().coerceIn(0, 255)
+                if (a > maxVertAlpha) maxVertAlpha = a
+                hdrVertFadeColors[i] = (a shl 24) or 0x00FFFFFF
+            }
+            if (maxVertAlpha <= 1) return true
+            val vertGradient = LinearGradient(
+                0f,
+                0f,
+                0f,
+                bh,
+                hdrVertFadeColors,
+                hdrVertFadePositions,
+                Shader.TileMode.CLAMP,
+            )
+            composedShader = ComposeShader(composedShader, vertGradient, PorterDuff.Mode.DST_IN)
+        }
+
+        hdrShaderPaint.shader = composedShader
         canvas.save()
         canvas.translate(dstRect.left, dstRect.top)
         canvas.scale(sx, sy)
@@ -339,7 +470,6 @@ internal class AppleLyricsHighlightHdrRenderer {
         hdrBmp: Bitmap,
         localLeft: Float,
         localRight: Float,
-        alphaAtLocalX: (Float) -> Int,
     ): Int {
         val clipMinX = minOf(dstRect.left, localLeft)
         val clipMaxX = maxOf(dstRect.right, localRight)
@@ -352,7 +482,7 @@ internal class AppleLyricsHighlightHdrRenderer {
             localRight = localRight,
             sliceWidthPx = HDR_FEATHER_SLICE_WIDTH_PX,
             maxSlices = MAX_HDR_FEATHER_SLICES,
-            alphaAtLocalX = alphaAtLocalX,
+            alphaAtLocalX = ::computeCurrentWordAlphaAtLocalX,
             onRun = { runLeft, runRight, runAlpha ->
                 canvas.save()
                 canvas.clipRect(runLeft, top, runRight, bottom)
@@ -361,6 +491,68 @@ internal class AppleLyricsHighlightHdrRenderer {
                 canvas.restore()
             },
         )
+    }
+
+    private fun getOrRasterizeWordHdrGlyph(
+        wordView: TextView,
+        layout: Layout,
+        rawText: CharSequence,
+        sourcePaint: TextPaint,
+        hdrRatio: Float,
+    ): CachedHdrGlyph? {
+        val textSizeBits = sourcePaint.textSize.toRawBits()
+        val typeface = sourcePaint.typeface
+        val fakeBold = sourcePaint.isFakeBoldText
+        val skewXBits = sourcePaint.textSkewX.toRawBits()
+        val letterSpacingBits = sourcePaint.letterSpacing.toRawBits()
+        val fontFeatureSettings = sourcePaint.fontFeatureSettings
+        val paintFlags = sourcePaint.flags
+        val hdrRatioBits = hdrRatio.toRawBits()
+
+        val bound = wordGlyphBindings[wordView]
+        if (bound != null &&
+            bound.layoutRef.get() === layout &&
+            bound.textSizeBits == textSizeBits &&
+            bound.typefaceRef?.get() === typeface &&
+            bound.fakeBold == fakeBold &&
+            bound.skewXBits == skewXBits &&
+            bound.letterSpacingBits == letterSpacingBits &&
+            bound.fontFeatureSettings == fontFeatureSettings &&
+            bound.paintFlags == paintFlags &&
+            bound.hdrRatioBits == hdrRatioBits
+        ) {
+            return bound.glyph
+        }
+
+        val textStr = rawText.toString()
+        if (textStr.isBlank()) return null
+        val glyph = getOrRasterizeHdrGlyph(textStr, sourcePaint, hdrRatio) ?: return null
+        if (bound != null) {
+            bound.layoutRef = WeakReference(layout)
+            bound.textSizeBits = textSizeBits
+            bound.typefaceRef = typeface?.let(::WeakReference)
+            bound.fakeBold = fakeBold
+            bound.skewXBits = skewXBits
+            bound.letterSpacingBits = letterSpacingBits
+            bound.fontFeatureSettings = fontFeatureSettings
+            bound.paintFlags = paintFlags
+            bound.hdrRatioBits = hdrRatioBits
+            bound.glyph = glyph
+        } else {
+            wordGlyphBindings[wordView] = BoundWordGlyphCache(
+                layoutRef = WeakReference(layout),
+                textSizeBits = textSizeBits,
+                typefaceRef = typeface?.let(::WeakReference),
+                fakeBold = fakeBold,
+                skewXBits = skewXBits,
+                letterSpacingBits = letterSpacingBits,
+                fontFeatureSettings = fontFeatureSettings,
+                paintFlags = paintFlags,
+                hdrRatioBits = hdrRatioBits,
+                glyph = glyph,
+            )
+        }
+        return glyph
     }
 
     private fun getOrRasterizeHdrGlyph(
@@ -443,14 +635,15 @@ internal class AppleLyricsHighlightHdrRenderer {
         }
     }
 
-    private fun findMaskForY(
+    internal fun findMaskForY(
         masks: List<FlexboxMaskSnapshot>,
         yInFlexbox: Float,
     ): FlexboxMaskSnapshot? {
         if (masks.isEmpty()) return null
         var best: FlexboxMaskSnapshot? = null
         var bestDist = Float.POSITIVE_INFINITY
-        for (mask in masks) {
+        for (i in masks.indices) {
+            val mask = masks[i]
             val rect = mask.rect
             if (rect.top <= yInFlexbox && yInFlexbox <= rect.bottom) {
                 return mask
@@ -488,7 +681,7 @@ internal class AppleLyricsHighlightHdrRenderer {
         return current === ancestor
     }
 
-    private fun computePositionInAncestor(
+    internal fun computePositionInAncestor(
         descendant: View,
         ancestor: ViewGroup,
         outPos: FloatArray,
@@ -516,6 +709,8 @@ internal class AppleLyricsHighlightHdrRenderer {
         const val MAX_GLYPH_DIM_PX = 1024
         const val MAX_GLYPH_CACHE_ENTRIES = 160
         const val HDR_GRADIENT_STOPS = 17
+        const val HDR_VERTICAL_FADE_STOPS = 9
+        const val VERTICAL_FADE_GRADIENT_TOLERANCE = 0.015f
         const val HDR_FEATHER_SLICE_WIDTH_PX = 4f
         const val MAX_HDR_FEATHER_SLICES = 64
         const val UNIFORM_ALPHA_TOLERANCE = 1

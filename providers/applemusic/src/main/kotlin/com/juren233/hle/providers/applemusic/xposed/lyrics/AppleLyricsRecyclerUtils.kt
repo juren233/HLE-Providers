@@ -118,16 +118,26 @@ private val missingActivePositionsClasses =
     Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
 
 internal fun AppleLyricsBlurHooks.appleLyricsActiveAdapterPositions(adapter: Any): Set<Int> {
+    val result = LinkedHashSet<Int>(4)
+    fillAppleLyricsActiveAdapterPositions(adapter, result)
+    return if (result.isEmpty()) emptySet() else result
+}
+
+internal fun AppleLyricsBlurHooks.fillAppleLyricsActiveAdapterPositions(
+    adapter: Any,
+    out: MutableSet<Int>,
+) {
+    out.clear()
     val clazz = adapter.javaClass
     var method = activePositionsMethodCache[clazz]
     if (method == null) {
-        if (clazz in missingActivePositionsClasses) return emptySet()
+        if (clazz in missingActivePositionsClasses) return
         val methodName = runCatching {
             lyricsAdapterMember(
                 adapter,
                 AppleMusicRuntimeMember.LYRICS_ADAPTER_ACTIVE_POSITIONS_METHOD,
             )
-        }.getOrNull() ?: return emptySet()
+        }.getOrNull() ?: return
         method = generateSequence(clazz) { it.superclass }
             .flatMap { it.declaredMethods.asSequence() }
             .firstOrNull { candidate ->
@@ -140,16 +150,18 @@ internal fun AppleLyricsBlurHooks.appleLyricsActiveAdapterPositions(adapter: Any
             activePositionsMethodCache[clazz] = method
         } else {
             missingActivePositionsClasses.add(clazz)
-            return emptySet()
+            return
         }
     }
-    val raw = runCatching { method.invoke(adapter) as? Iterable<*> }.getOrNull() ?: return emptySet()
-    val result = LinkedHashSet<Int>(4)
+    val raw = try {
+        method.invoke(adapter) as? Iterable<*>
+    } catch (_: Throwable) {
+        null
+    } ?: return
     for (item in raw) {
         val pos = (item as? Number)?.toInt() ?: continue
-        if (pos >= 0) result.add(pos)
+        if (pos >= 0) out.add(pos)
     }
-    return if (result.isEmpty()) emptySet() else result
 }
 
 internal fun AppleLyricsBlurHooks.appleLyricsLineBeginMs(
@@ -586,4 +598,339 @@ internal fun AppleLyricsBlurHooks.findAppleLyricsScrollToPositionWithOffsetMetho
         }
         ?.apply { isAccessible = true }
 }
+
+internal const val APPLE_LYRICS_ITEM_VIEW_CACHE_SIZE = 16
+internal const val APPLE_LYRICS_IDLE_PREFETCH_LOOKAHEAD = 4
+internal const val APPLE_LYRICS_IDLE_PREFETCH_SETTLE_DELAY_MS = 600L
+internal const val APPLE_LYRICS_IDLE_PREFETCH_STEP_DELAY_MS = 220L
+internal const val APPLE_LYRICS_IDLE_PREFETCH_ANIMATOR_RETRY_MS = 120L
+internal const val APPLE_LYRICS_IDLE_PREFETCH_MAX_ANIMATOR_RETRIES = 6
+internal const val APPLE_LYRICS_IDLE_PREFETCH_COLD_THRESHOLD_NS = 1_500_000L
+
+private val setItemViewCacheSizeMethodCache = ConcurrentHashMap<Class<*>, Method>()
+private val missingSetItemViewCacheSizeClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+private val gapWorkerPrefetchMethodCache = ConcurrentHashMap<Class<*>, Method>()
+private val missingGapWorkerPrefetchClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+private val itemAnimatorIsRunningMethodCache = ConcurrentHashMap<Class<*>, Method>()
+private val missingItemAnimatorIsRunningClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+private val lyricsAdapterLyricsMethodCache = ConcurrentHashMap<Class<*>, Method>()
+private val missingLyricsAdapterLyricsClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+internal fun resolveAppleRecyclerSetItemViewCacheSizeMethod(clazz: Class<*>): Method? {
+    setItemViewCacheSizeMethodCache[clazz]?.let { return it }
+    if (clazz in missingSetItemViewCacheSizeClasses) return null
+    val resolved = generateSequence(clazz) { it.superclass }
+        .flatMap { it.declaredMethods.asSequence() }
+        .firstOrNull { method ->
+            method.name == "setItemViewCacheSize" &&
+                !Modifier.isStatic(method.modifiers) &&
+                method.returnType == Void.TYPE &&
+                method.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
+        }
+        ?.apply { isAccessible = true }
+    if (resolved != null) {
+        setItemViewCacheSizeMethodCache[clazz] = resolved
+        missingSetItemViewCacheSizeClasses.remove(clazz)
+        return resolved
+    }
+    missingSetItemViewCacheSizeClasses.add(clazz)
+    return null
+}
+
+/**
+ * 结构化解析 AndroidX `GapWorker.prefetchPositionWithDeadline(RecyclerView, int, long)`：
+ * 从 `RecyclerView` 继承链中寻找实现 `Runnable` 的字段类型，并在其声明的静态方法中匹配
+ * 唯一 `(RecyclerView, int, long) -> non-void` 签名，避免硬编码任何混淆类名或方法名。
+ */
+internal fun resolveAppleRecyclerGapWorkerPrefetchMethod(recyclerClass: Class<*>): Method? {
+    gapWorkerPrefetchMethodCache[recyclerClass]?.let { return it }
+    if (recyclerClass in missingGapWorkerPrefetchClasses) return null
+    val resolved = generateSequence(recyclerClass) { it.superclass }
+        .flatMap { owner -> owner.declaredFields.asSequence() }
+        .map { it.type }
+        .distinct()
+        .filter { candidate ->
+            !candidate.isPrimitive &&
+                Runnable::class.java.isAssignableFrom(candidate)
+        }
+        .mapNotNull { workerClass ->
+            workerClass.declaredMethods.firstOrNull { method ->
+                Modifier.isStatic(method.modifiers) &&
+                    method.returnType != Void.TYPE &&
+                    method.parameterTypes.size == 3 &&
+                    method.parameterTypes[0].isAssignableFrom(recyclerClass) &&
+                    method.parameterTypes[1] == Int::class.javaPrimitiveType &&
+                    method.parameterTypes[2] == Long::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
+        }
+        .firstOrNull()
+    if (resolved != null) {
+        gapWorkerPrefetchMethodCache[recyclerClass] = resolved
+        missingGapWorkerPrefetchClasses.remove(recyclerClass)
+        return resolved
+    }
+    missingGapWorkerPrefetchClasses.add(recyclerClass)
+    return null
+}
+
+internal fun resolveAppleRecyclerItemAnimatorIsRunningMethod(animatorClass: Class<*>): Method? {
+    itemAnimatorIsRunningMethodCache[animatorClass]?.let { return it }
+    if (animatorClass in missingItemAnimatorIsRunningClasses) return null
+    val named = generateSequence(animatorClass) { it.superclass }
+        .flatMap { it.declaredMethods.asSequence() }
+        .firstOrNull { method ->
+            method.name == "isRunning" &&
+                !Modifier.isStatic(method.modifiers) &&
+                method.parameterCount == 0 &&
+                method.returnType == Boolean::class.javaPrimitiveType
+        }
+        ?.apply { isAccessible = true }
+    if (named != null) {
+        itemAnimatorIsRunningMethodCache[animatorClass] = named
+        missingItemAnimatorIsRunningClasses.remove(animatorClass)
+        return named
+    }
+    val abstractFallback = generateSequence(animatorClass) { it.superclass }
+        .mapNotNull { owner ->
+            val candidates = owner.declaredMethods.filter { method ->
+                Modifier.isAbstract(method.modifiers) &&
+                    !Modifier.isStatic(method.modifiers) &&
+                    method.parameterCount == 0 &&
+                    method.returnType == Boolean::class.javaPrimitiveType
+            }
+            candidates.singleOrNull()?.apply { isAccessible = true }
+        }
+        .firstOrNull()
+    if (abstractFallback != null) {
+        itemAnimatorIsRunningMethodCache[animatorClass] = abstractFallback
+        missingItemAnimatorIsRunningClasses.remove(animatorClass)
+        return abstractFallback
+    }
+    missingItemAnimatorIsRunningClasses.add(animatorClass)
+    return null
+}
+
+internal fun isAppleRecyclerItemAnimatorRunning(recyclerView: View): Boolean {
+    val animator = runCatching {
+        AppleReflection.call(recyclerView, "getItemAnimator")
+    }.getOrNull() ?: return false
+    val method = resolveAppleRecyclerItemAnimatorIsRunningMethod(animator.javaClass) ?: return false
+    return runCatching { method.invoke(animator) as? Boolean }.getOrNull() == true
+}
+
+internal fun AppleLyricsBlurHooks.appleLyricsAdapterLyricsIdentity(adapter: Any): Int {
+    val clazz = adapter.javaClass
+    var method = lyricsAdapterLyricsMethodCache[clazz]
+    if (method == null) {
+        if (clazz in missingLyricsAdapterLyricsClasses) return 0
+        val methodName = runCatching {
+            lyricsAdapterMember(adapter, AppleMusicRuntimeMember.LYRICS_ADAPTER_LYRICS_METHOD)
+        }.getOrNull() ?: return 0
+        method = generateSequence(clazz) { it.superclass }
+            .flatMap { it.declaredMethods.asSequence() }
+            .firstOrNull { candidate ->
+                candidate.name == methodName &&
+                    !Modifier.isStatic(candidate.modifiers) &&
+                    candidate.parameterCount == 0
+            }
+            ?.apply { isAccessible = true }
+        if (method != null) {
+            lyricsAdapterLyricsMethodCache[clazz] = method
+        } else {
+            missingLyricsAdapterLyricsClasses.add(clazz)
+            return 0
+        }
+    }
+    val lyrics = runCatching { method.invoke(adapter) }.getOrNull() ?: return 0
+    return System.identityHashCode(lyrics)
+}
+
+/**
+ * 将歌词页 `RecyclerView` 视图缓存由默认 2 槽提升至 [APPLE_LYRICS_ITEM_VIEW_CACHE_SIZE]，
+ * 防止 `ty9` 预测布局在屏底预绑的 2–3 行立即被驱逐进 `RecycledViewPool` 并在下次切句重头膨胀。
+ */
+internal fun AppleLyricsBlurHooks.ensureAppleLyricsRecyclerViewCacheSize(recyclerView: View) {
+    val shouldConfigure = blurState.withRuntimeState(recyclerView) { state ->
+        if (state.viewCacheConfigured) {
+            false
+        } else {
+            state.viewCacheConfigured = true
+            true
+        }
+    }
+    if (!shouldConfigure) return
+    val method = resolveAppleRecyclerSetItemViewCacheSizeMethod(recyclerView.javaClass) ?: return
+    val ok = runCatching {
+        method.invoke(recyclerView, APPLE_LYRICS_ITEM_VIEW_CACHE_SIZE)
+    }.isSuccess
+    if (ok && AppleProviderEnvironment.diagnosticsEnabled) {
+        ProviderLogger.diagnostic(
+            "Apple Music 歌词列表视图缓存已提升: recycler=${recyclerView.javaClass.simpleName}@" +
+                "${System.identityHashCode(recyclerView)}, cacheSize=$APPLE_LYRICS_ITEM_VIEW_CACHE_SIZE"
+        )
+    }
+}
+
+internal fun AppleLyricsBlurHooks.cancelAppleLyricsIdlePrefetch(
+    recyclerView: View,
+    clearPositions: Boolean = false,
+) {
+    val pending = blurState.withExistingRuntimeState(recyclerView) { state ->
+        val current = state.pendingIdlePrefetch
+        state.pendingIdlePrefetch = null
+        state.idlePrefetchAnimatorRetries = 0
+        if (clearPositions) {
+            state.prefetchedAdapterRef = null
+            state.prefetchedLyricsIdentity = 0
+            state.prefetchedItemCount = -1
+            state.prefetchedPositions.clear()
+        }
+        current
+    }
+    pending?.let(recyclerView::removeCallbacks)
+}
+
+internal fun AppleLyricsBlurHooks.scheduleAppleLyricsIdlePrefetch(
+    recyclerView: View,
+    delayMs: Long = APPLE_LYRICS_IDLE_PREFETCH_SETTLE_DELAY_MS,
+) {
+    if (!recyclerView.isAttachedToWindow) return
+    val viewRef = WeakReference(recyclerView)
+    val runnable = object : Runnable {
+        override fun run() {
+            val target = viewRef.get() ?: return
+            val isCurrent = blurState.withExistingRuntimeState(target) { state ->
+                if (state.pendingIdlePrefetch === this) {
+                    state.pendingIdlePrefetch = null
+                    true
+                } else {
+                    false
+                }
+            } == true
+            if (!isCurrent) return
+            runAppleLyricsIdlePrefetchStep(target)
+        }
+    }
+    val previous = blurState.withRuntimeState(recyclerView) { state ->
+        val prev = state.pendingIdlePrefetch
+        state.pendingIdlePrefetch = runnable
+        prev
+    }
+    previous?.let(recyclerView::removeCallbacks)
+    recyclerView.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+}
+
+internal fun AppleLyricsBlurHooks.runAppleLyricsIdlePrefetchStep(recyclerView: View) {
+    if (!recyclerView.isAttachedToWindow || !recyclerView.isShown) return
+    if (recyclerView.width <= 0 || recyclerView.height <= 0) return
+    if (recyclerView.isLayoutRequested || recyclerView.isInLayout) return
+    val container = recyclerView as? ViewGroup ?: return
+    if (container.childCount <= 0) return
+    if (appleLyricsRecyclerScrollState(recyclerView) != AppleLyricsBlurHooks.APPLE_LYRICS_SCROLL_STATE_IDLE) {
+        return
+    }
+    val suspended = blurState.withExistingRuntimeState(recyclerView) { it.suspendedForScroll } == true
+    if (suspended) return
+
+    if (isAppleRecyclerItemAnimatorRunning(recyclerView)) {
+        val retry = blurState.withRuntimeState(recyclerView) { state ->
+            if (state.idlePrefetchAnimatorRetries < APPLE_LYRICS_IDLE_PREFETCH_MAX_ANIMATOR_RETRIES) {
+                state.idlePrefetchAnimatorRetries += 1
+                true
+            } else {
+                state.idlePrefetchAnimatorRetries = 0
+                false
+            }
+        }
+        if (retry) {
+            scheduleAppleLyricsIdlePrefetch(recyclerView, APPLE_LYRICS_IDLE_PREFETCH_ANIMATOR_RETRY_MS)
+        }
+        return
+    }
+    blurState.withRuntimeState(recyclerView) { it.idlePrefetchAnimatorRetries = 0 }
+
+    val adapter = appleRecyclerAdapter(recyclerView) ?: return
+    if (!isAppleLyricsRecyclerAdapter(adapter)) return
+    val itemCount = appleRecyclerAdapterItemCount(adapter)
+    if (itemCount <= 0) return
+
+    ensureAppleLyricsRecyclerViewCacheSize(recyclerView)
+    val prefetchMethod = resolveAppleRecyclerGapWorkerPrefetchMethod(recyclerView.javaClass) ?: return
+
+    var minVisible = Int.MAX_VALUE
+    var maxVisible = -1
+    for (index in 0 until container.childCount) {
+        val child = container.getChildAt(index) ?: continue
+        if (child.visibility != View.VISIBLE || child.width <= 0 || child.height <= 0) continue
+        val pos = appleLyricsChildAdapterPosition(recyclerView, child)
+        if (pos >= 0) {
+            if (pos < minVisible) minVisible = pos
+            if (pos > maxVisible) maxVisible = pos
+        }
+    }
+    if (maxVisible < 0 || maxVisible + 1 >= itemCount) return
+
+    val lyricsIdentity = appleLyricsAdapterLyricsIdentity(adapter)
+    val endPos = minOf(maxVisible + APPLE_LYRICS_IDLE_PREFETCH_LOOKAHEAD, itemCount - 1)
+    val keepMin = (minVisible - 8).coerceAtLeast(0)
+    val keepMax = maxVisible + 8
+    val candidates = blurState.withRuntimeState(recyclerView) { state ->
+        if (state.prefetchedAdapterRef?.get() !== adapter ||
+            state.prefetchedLyricsIdentity != lyricsIdentity ||
+            state.prefetchedItemCount != itemCount
+        ) {
+            state.prefetchedAdapterRef = WeakReference(adapter)
+            state.prefetchedLyricsIdentity = lyricsIdentity
+            state.prefetchedItemCount = itemCount
+            state.prefetchedPositions.clear()
+        } else if (state.prefetchedPositions.size > APPLE_LYRICS_ITEM_VIEW_CACHE_SIZE) {
+            val it = state.prefetchedPositions.iterator()
+            while (it.hasNext()) {
+                val p = it.next()
+                if (p < keepMin || p > keepMax) it.remove()
+            }
+        }
+        buildList(endPos - maxVisible) {
+            for (pos in (maxVisible + 1)..endPos) {
+                if (pos !in state.prefetchedPositions) add(pos)
+            }
+        }
+    }
+    if (candidates.isEmpty()) return
+
+    for (index in candidates.indices) {
+        val pos = candidates[index]
+        val startNs = System.nanoTime()
+        val succeeded = AppleMainThreadCost.section("lyrics_idle_prefetch") {
+            runCatching {
+                prefetchMethod.invoke(null, recyclerView, pos, Long.MAX_VALUE)
+            }.isSuccess
+        }
+        val elapsedNs = System.nanoTime() - startNs
+        if (!succeeded) return
+        blurState.withRuntimeState(recyclerView) { state ->
+            state.prefetchedPositions.add(pos)
+        }
+        if (elapsedNs >= APPLE_LYRICS_IDLE_PREFETCH_COLD_THRESHOLD_NS) {
+            if (AppleProviderEnvironment.diagnosticsEnabled) {
+                ProviderLogger.diagnostic(
+                    "Apple Music 歌词空闲预绑: pos=$pos/$itemCount, " +
+                        "elapsedMs=${"%.1f".format(elapsedNs / 1_000_000.0)}"
+                )
+            }
+            if (index + 1 < candidates.size) {
+                scheduleAppleLyricsIdlePrefetch(recyclerView, APPLE_LYRICS_IDLE_PREFETCH_STEP_DELAY_MS)
+            }
+            return
+        }
+    }
+}
+
 

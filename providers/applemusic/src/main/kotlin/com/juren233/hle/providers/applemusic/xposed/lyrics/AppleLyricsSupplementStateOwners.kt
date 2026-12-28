@@ -25,6 +25,29 @@ internal class AppleLyricsMethodInstallDedup {
     fun markInstalled(method: Executable): Boolean = methods.add(method)
 }
 
+internal data class CachedApplePronunciationWordsDecision(
+    val methodName: String,
+    val songId: String?,
+    val hideMandarin: Boolean,
+    val overridePronunciation: Boolean,
+    val onlineRevision: Long,
+    val textCacheGeneration: Int,
+    val originalSize: Int,
+    val wordTrack: ApplePronunciationWordTrack,
+    val mainTimingPronunciation: String?,
+    val officialPronunciation: String?,
+    val onlinePronunciation: String?,
+)
+
+internal data class CachedApplePronunciationLineTextDecision(
+    val songId: String?,
+    val overridePronunciation: Boolean,
+    val onlineRevision: Long,
+    val textCacheGeneration: Int,
+    val simplifyEnabled: Boolean,
+    val displayText: String,
+)
+
 /**
  * Owns the pronunciation language, per-lyric-object context, one-shot render plan and
  * render-scope state.
@@ -36,10 +59,56 @@ internal class AppleLyricsMethodInstallDedup {
 internal class AppleLyricsPronunciationState {
     private val languagesBySongId = ConcurrentHashMap<String, List<String>>()
     private val contextByLyricObject = WeakIdentityMap<Any, ApplePronunciationContext>()
+    private val wordsDecisionByAddress = ConcurrentHashMap<Long, CachedApplePronunciationWordsDecision>()
+    private val wordsDecisionByLineFallback = WeakIdentityMap<Any, CachedApplePronunciationWordsDecision>()
+    private val lineDisplayByAddress = ConcurrentHashMap<Long, CachedApplePronunciationLineTextDecision>()
     private val pendingRenderPlans = Collections.synchronizedMap(
         IdentityHashMap<Any, ApplePronunciationRenderPlan>()
     )
     private val wordRenderContexts = ThreadLocalStack<ApplePronunciationWordRenderContext>()
+
+    fun wordsDecisionFor(line: Any, methodName: String): CachedApplePronunciationWordsDecision? {
+        val addr = AppleNativeLyricTextCache.pointerAddress(line)
+        if (addr != 0L) {
+            val slot = if (methodName.contains("Background", ignoreCase = true)) 1 else 0
+            return wordsDecisionByAddress[AppleNativeLyricTextCache.packKey(addr, slot)]
+        }
+        return wordsDecisionByLineFallback[line]
+    }
+
+    fun rememberWordsDecision(line: Any, decision: CachedApplePronunciationWordsDecision) {
+        val addr = AppleNativeLyricTextCache.pointerAddress(line)
+        if (addr != 0L) {
+            val slot = if (decision.methodName.contains("Background", ignoreCase = true)) 1 else 0
+            if (wordsDecisionByAddress.size >= MAX_LINE_DECISIONS) {
+                wordsDecisionByAddress.clear()
+            }
+            wordsDecisionByAddress[AppleNativeLyricTextCache.packKey(addr, slot)] = decision
+            return
+        }
+        wordsDecisionByLineFallback[line] = decision
+    }
+
+    fun lineDisplayFor(line: Any, slot: Int): CachedApplePronunciationLineTextDecision? {
+        val addr = AppleNativeLyricTextCache.pointerAddress(line)
+        if (addr == 0L) return null
+        return lineDisplayByAddress[AppleNativeLyricTextCache.packKey(addr, slot)]
+    }
+
+    fun rememberLineDisplay(line: Any, slot: Int, decision: CachedApplePronunciationLineTextDecision) {
+        val addr = AppleNativeLyricTextCache.pointerAddress(line)
+        if (addr == 0L) return
+        if (lineDisplayByAddress.size >= MAX_LINE_DECISIONS) {
+            lineDisplayByAddress.clear()
+        }
+        lineDisplayByAddress[AppleNativeLyricTextCache.packKey(addr, slot)] = decision
+    }
+
+    fun clearLineDecisions() {
+        wordsDecisionByAddress.clear()
+        wordsDecisionByLineFallback.clear()
+        lineDisplayByAddress.clear()
+    }
 
     fun rememberLanguages(songId: String, languages: List<String>) {
         languagesBySongId[songId] = languages
@@ -90,6 +159,7 @@ internal class AppleLyricsPronunciationState {
     internal companion object {
         /** Kept equal to the pre-migration inline cap in registerApplePronunciationRenderPlan. */
         const val MAX_RENDER_PLANS = 256
+        const val MAX_LINE_DECISIONS = 512
     }
 }
 
@@ -121,6 +191,9 @@ internal class AppleLyricsPronunciationDiagnostics {
 
     fun markRuntimeReported(songId: String, dedupeKey: String): Boolean =
         runtimeKeys.add("$songId|$dedupeKey")
+
+    fun hasBindingReported(songId: String, dedupeKey: String): Boolean =
+        bindingKeys.contains("$songId|$dedupeKey")
 
     fun markBindingReported(songId: String, dedupeKey: String): Boolean =
         bindingKeys.add("$songId|$dedupeKey")

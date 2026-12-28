@@ -7,6 +7,7 @@
 package com.juren233.hle.providers.applemusic.xposed
 
 import android.graphics.Rect
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
@@ -30,7 +31,55 @@ internal class AppleDataBindingMetadataHooks(
 ) {
     private companion object {
         const val MAX_GENERIC_RECYCLER_MEDIA_IDS = 512
+        /** 同一 `(binding, mediaId, bindGeneration)` 在稳态播放进度条频繁触发 `executePendingBindings` 时的最小复检间隔。 */
+        const val STEADY_EXECUTE_RECHECK_INTERVAL_MS = 1_000L
+
+        /** 歌词逐字内部词级布局根视图 ID 名；这些轻量绑定永不承载曲目/专辑元数据，跳过 capture 以消除切句绑行开销。 */
+        val LYRICS_WORD_BINDING_ROOT_ID_NAMES = arrayOf(
+            "song_lyrics_word",
+            "song_lyrics_bg_word",
+            "song_lyrics_word_pronunciation",
+            "song_lyrics_word_pronunciation_bg",
+            "lyrics_pronunciation_vertical_group",
+            "lyrics_karaoke_non_breaking_span",
+        )
     }
+
+    @Volatile
+    private var cachedLyricsWordBindingRootIds: IntArray? = null
+
+    private fun isLyricsWordBindingRoot(root: View): Boolean {
+        val id = root.id
+        if (id == View.NO_ID || id == 0) return false
+        val ids = cachedLyricsWordBindingRootIds ?: resolveLyricsWordBindingRootIds(root).also {
+            cachedLyricsWordBindingRootIds = it
+        }
+        for (i in ids.indices) {
+            if (ids[i] == id) return true
+        }
+        return false
+    }
+
+    private fun resolveLyricsWordBindingRootIds(root: View): IntArray {
+        val res = root.resources ?: return IntArray(0)
+        val out = IntArray(LYRICS_WORD_BINDING_ROOT_ID_NAMES.size)
+        var count = 0
+        for (name in LYRICS_WORD_BINDING_ROOT_ID_NAMES) {
+            val resolved = runCatching {
+                res.getIdentifier(name, "id", AppleLyricsBlurHooks.APPLE_MUSIC_PACKAGE)
+            }.getOrDefault(0)
+            if (resolved != 0) {
+                out[count++] = resolved
+            }
+        }
+        return if (count == out.size) out else out.copyOf(count)
+    }
+
+    internal data class SteadyExecuteCheck(
+        val mediaId: String,
+        val bindGeneration: Long,
+        val checkedAtElapsedMs: Long,
+    )
     private val profiledNotifyItemChanged by lazy { runtime.profiledRecyclerNotifyItemChanged() }
 
     private val bindingRefs = WeakReferenceBuckets<String, Any>()
@@ -63,6 +112,8 @@ internal class AppleDataBindingMetadataHooks(
     internal val pendingRefreshes =
         Collections.synchronizedMap(WeakHashMap<Any, PendingDataBindingRefresh>())
     private val bindGenerations = Collections.synchronizedMap(WeakHashMap<Any, Long>())
+    internal val steadyExecuteChecks =
+        Collections.synchronizedMap(WeakHashMap<Any, SteadyExecuteCheck>())
     internal val visibleResolutionPosts =
         Collections.synchronizedMap(
             WeakHashMap<Any, PendingVisibleDataBindingResolution>()
@@ -86,6 +137,7 @@ internal class AppleDataBindingMetadataHooks(
     @Volatile
     private var subtitleVariableId: Int? = null
     private val resolvedVariableIds = ConcurrentHashMap<String, Int>()
+    private val visibleRectScratch = ThreadLocal.withInitial { Rect() }
 
     fun installDataBindingHooks() {
         runCatching {
@@ -153,9 +205,10 @@ internal class AppleDataBindingMetadataHooks(
                 Int::class.javaPrimitiveType!!,
             ).apply { isAccessible = true }
             runtime.hookRegistrar.installHook(bindingConstructor, after = { chain, _ ->
-                chain.thisObject?.let { binding ->
-                    capture(binding, chain.args.getOrNull(1) as? View)
-                }
+                val binding = chain.thisObject ?: return@installHook
+                val root = chain.args.getOrNull(1) as? View
+                if (root != null && isLyricsWordBindingRoot(root)) return@installHook
+                capture(binding, root)
             })
             runtime.hookRegistrar.installHook(registrationMethod, after = { chain, _ ->
                 val binding = chain.thisObject ?: return@installHook
@@ -172,6 +225,17 @@ internal class AppleDataBindingMetadataHooks(
                 val mediaId = bindingMediaIds[binding] ?: return@installHook
                 val root = bindingRootViews[binding]?.get() ?: return@installHook
                 if (!isRootVisible(root)) return@installHook
+                val currentGen = generation(binding)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val lastCheck = steadyExecuteChecks[binding]
+                if (lastCheck != null &&
+                    lastCheck.mediaId == mediaId &&
+                    lastCheck.bindGeneration == currentGen &&
+                    nowElapsed - lastCheck.checkedAtElapsedMs < STEADY_EXECUTE_RECHECK_INTERVAL_MS
+                ) {
+                    return@installHook
+                }
+                steadyExecuteChecks[binding] = SteadyExecuteCheck(mediaId, currentGen, nowElapsed)
                 invalidateOverwrittenAlias(binding, mediaId, root)
                 postVisibleResolution(binding, mediaId)
             })
@@ -345,10 +409,12 @@ internal class AppleDataBindingMetadataHooks(
         host.onBeginBindingModel(binding)
         appliedAliases.remove(binding)
         pendingRefreshes.remove(binding)
+        steadyExecuteChecks.remove(binding)
     }
 
     fun clearMediaId(binding: Any) {
         bindingMediaIds.remove(binding)
+        steadyExecuteChecks.remove(binding)
     }
 
     fun generation(binding: Any): Long = synchronized(bindGenerations) {
@@ -364,6 +430,9 @@ internal class AppleDataBindingMetadataHooks(
         val previousMediaId = bindingMediaIds[binding]
         host.onBindingMediaIdChanged(binding, previousMediaId, mediaId)
         bindingMediaIds[binding] = mediaId
+        if (previousMediaId != mediaId) {
+            steadyExecuteChecks.remove(binding)
+        }
         bindingRefs.add(mediaId, binding)
         val root = bindingRootViews[binding]?.get()
         if (root != null && isRootVisible(root)) {
@@ -453,7 +522,7 @@ internal class AppleDataBindingMetadataHooks(
             !root.isAttachedToWindow || root.visibility != View.VISIBLE ||
             !root.isShown || root.width <= 0 || root.height <= 0
         ) return false
-        val visibleRect = Rect()
+        val visibleRect = visibleRectScratch.get()!!
         return root.getGlobalVisibleRect(visibleRect) &&
             visibleRect.width() > 0 && visibleRect.height() > 0
     }
@@ -726,6 +795,7 @@ internal class AppleDataBindingMetadataHooks(
     fun clearConfigurationState() {
         appliedAliases.clear()
         pendingRefreshes.clear()
+        steadyExecuteChecks.clear()
         bindGenerations.clear()
         recyclerRootVisibleResolutionIds.clear()
     }

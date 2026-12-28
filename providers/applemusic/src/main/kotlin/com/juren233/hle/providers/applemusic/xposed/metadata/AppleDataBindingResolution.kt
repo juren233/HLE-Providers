@@ -86,6 +86,7 @@ internal fun AppleDataBindingMetadataHooks.invalidateOverwrittenAlias(binding: A
         )
     ) return
     appliedAliases.remove(binding)
+    steadyExecuteChecks.remove(binding)
     if (AppleProviderEnvironment.diagnosticsEnabled) {
         ProviderLogger.info(
             "Apple Music 元数据链路: seq=${host.nextMetadataTraceSequence()}, " +

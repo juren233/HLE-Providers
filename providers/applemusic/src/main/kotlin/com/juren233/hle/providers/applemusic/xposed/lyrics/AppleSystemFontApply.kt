@@ -109,20 +109,31 @@ internal fun AppleSystemFontHooks.logAppleSystemFontDrawState(view: TextView) {
     val viewTypeface = view.typeface
     val paint = view.paint
     val paintTypeface = paint.typeface
+    val layout = view.layout
+    var sig = 1125899906842597L
+    sig = sig * 31L + (viewTypeface?.weight ?: -1)
+    sig = sig * 31L + (paintTypeface?.weight ?: -1)
+    sig = sig * 31L + System.identityHashCode(viewTypeface)
+    sig = sig * 31L + System.identityHashCode(paintTypeface)
+    sig = sig * 31L + System.identityHashCode(layout)
+    sig = sig * 31L + (layout?.text?.length ?: -1)
+    if (appleSystemFontLastDrawDiagSig[view] == sig) return
+    appleSystemFontLastDrawDiagSig[view] = sig
+    val traceKey = listOf(
+        "font_draw",
+        view.javaClass.name,
+        viewTypeface?.weight,
+        paintTypeface?.weight,
+        viewTypeface === paintTypeface,
+        paint.textSize.roundToInt(),
+    ).joinToString(":")
+    if (!appleSystemFontDebugTraceKeys.add(traceKey)) return
     // onDraw 诊断不能调用 CustomTextView.getText()，否则会重新进入 Future 解析 Hook。
-    val text = view.layout?.text
+    val text = layout?.text
         ?.toString()
         ?.replace('\n', ' ')
         ?.take(32)
         .orEmpty()
-    val traceKey = listOf(
-        "font_draw",
-        System.identityHashCode(view),
-        viewTypeface?.weight,
-        paintTypeface?.weight,
-        text,
-    ).joinToString(":")
-    if (!appleSystemFontDebugTraceKeys.add(traceKey)) return
     ProviderLogger.debug(
         "Apple 系统字体粗细最终绘制：view=${view.javaClass.name}@" +
             System.identityHashCode(view) +
@@ -141,6 +152,7 @@ internal fun AppleSystemFontHooks.applyAppleSystemFontForTextView(
     textOverride: CharSequence? = null,
     stage: String,
     requestLayout: Boolean = true,
+    usesCjkOverride: Boolean? = null,
 ) {
     if (appleSystemFontApplyGuard.isActive) return
     if (skipDormantAppleSystemFontView(view, view.typeface)) return
@@ -175,6 +187,23 @@ internal fun AppleSystemFontHooks.applyAppleSystemFontForTextView(
         )
         val useSystemFont = mode == AppleSystemFontWeightPolicy.FontMode.SYSTEM
         val useAppleWeight = mode == AppleSystemFontWeightPolicy.FontMode.APPLE_WEIGHT
+        val textSizePx = view.textSize
+        val textSizeBits = textSizePx.toRawBits()
+        val currentScale = if (useSystemFont || useAppleWeight) currentMiuiFontWeightScale() else -1
+        val usesCjk = if (useAppleWeight) {
+            usesCjkOverride ?: AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(content)
+        } else {
+            false
+        }
+        if (activeState != null &&
+            current === activeState.appliedTypeface &&
+            activeState.appliedMode == mode &&
+            activeState.appliedScale == currentScale &&
+            activeState.appliedTextSizeBits == textSizeBits &&
+            (!useAppleWeight || activeState.appliedUsesCjk == usesCjk)
+        ) {
+            return@run
+        }
         if (useAppleWeight && originalFromReplacement != null) {
             val semanticWeight = AppleSystemFontWeightPolicy.semanticWeight(
                 reportedWeight = requestedWeight,
@@ -183,7 +212,7 @@ internal fun AppleSystemFontHooks.applyAppleSystemFontForTextView(
             val expectedSignature = AppleSystemFontReplacementSignature(
                 effectiveSfProWeight = mappedAppleSystemFontWeight(semanticWeight),
                 semanticWeight = semanticWeight,
-                usesCjkFallback = AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(content),
+                usesCjkFallback = usesCjk,
                 italic = italic,
             )
             if (appliedSignature == expectedSignature) {
@@ -194,18 +223,23 @@ internal fun AppleSystemFontHooks.applyAppleSystemFontForTextView(
                     italic = italic,
                     originalStyle = originalStyle,
                     appliedTypeface = current,
+                    appliedMode = mode,
+                    appliedScale = currentScale,
+                    appliedTextSizeBits = textSizeBits,
+                    appliedUsesCjk = usesCjk,
                 )
                 return@run
             }
         }
         val target = when {
-            useSystemFont -> createSystemDefaultTypeface(requestedWeight, italic, view.textSize)
+            useSystemFont -> createSystemDefaultTypeface(requestedWeight, italic, textSizePx)
             useAppleWeight -> createAppleWeightAdjustedTypeface(
                 original = original,
                 requestedWeight = requestedWeight,
                 italic = italic,
                 text = content,
-                textSizePx = view.textSize,
+                textSizePx = textSizePx,
+                usesCjkOverride = usesCjk,
             )
             else -> original
         }
@@ -217,6 +251,10 @@ internal fun AppleSystemFontHooks.applyAppleSystemFontForTextView(
                 italic = italic,
                 originalStyle = originalStyle,
                 appliedTypeface = target,
+                appliedMode = mode,
+                appliedScale = currentScale,
+                appliedTextSizeBits = textSizeBits,
+                appliedUsesCjk = usesCjk,
             )
         }
         if (current === target) return@run
@@ -248,6 +286,7 @@ internal fun AppleSystemFontHooks.rememberAppleSystemFontReplacement(
     italic: Boolean,
 ) {
     if (replacement === original) return
+    appleSystemFontHasReplacements = true
     synchronized(appleSystemFontOriginalTypefacesByReplacement) {
         appleSystemFontOriginalTypefacesByReplacement[replacement] = original
     }

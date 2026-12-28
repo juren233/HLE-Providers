@@ -147,6 +147,30 @@ class AppleHookRegistrarTest {
         assertEquals(listOf(false, false), validations)
     }
 
+    @Test
+    fun `dex method watchdog fast path emits firstProbe and firstValid once across repeated validations`() {
+        val events = mutableListOf<Pair<String, String>>()
+        val watchdog = com.juren233.hle.providers.applemusic.xposed.diagnostics.DexMethodWatchdog { event ->
+            events += event.stage to event.result
+        }
+        watchdog.register("k1", "rk1")
+        watchdog.callback("k1")
+        repeat(50) {
+            watchdog.validation("k1", true, "ok")
+        }
+        assertEquals(
+            listOf(
+                "firstCallback" to "observed",
+                "firstProbe" to "valid",
+                "firstValid" to "valid",
+            ),
+            events,
+        )
+        val snap = watchdog.snapshot("k1")
+        assertEquals(50L, snap?.validationCount)
+        assertEquals(true, snap?.validObserved)
+    }
+
     private fun chain(failure: Throwable? = null): OfficialProviderCall = object : OfficialProviderCall {
         override val executable: Executable = TEST_EXECUTABLE
         override val thisObject: Any? = null

@@ -59,6 +59,7 @@ internal object AppleLyricsCjkHighlightEngine {
         val wordEndMs: Float,
         val fadeStartMs: Float,
         val fadeEndMs: Float,
+        val syncedToLineSwitch: Boolean = false,
     ) {
         val width: Float get() = (restRight - restLeft).coerceAtLeast(0f)
         val centerX: Float get() = (restLeft + restRight) * 0.5f
@@ -152,6 +153,7 @@ internal object AppleLyricsCjkHighlightEngine {
         isRtl: Boolean = false,
         leaveMs: Float? = null,
         lineSwitchStartMs: Float? = null,
+        lineSwitchEndMs: Float? = null,
         leaveLeadMs: Float = CjkLyricsHighlightPolicy.TRAIL_LEAVE_MARGIN_MS,
         segmenter: (String, Int, BooleanArray?) -> List<IntRange> = CjkLyricsHighlightPolicy::segmentCjkRanges,
     ): LineHighlightPlan? {
@@ -451,17 +453,20 @@ internal object AppleLyricsCjkHighlightEngine {
                         maxCharDurationMs = maxCharDur,
                     )
                     val peak = if (emphasized) CjkLyricsHighlightPolicy.cjkWordPeakScale(wordDur) else 1f
-                    val (fadeStart, fadeEnd) = if (emphasized) {
-                        resolveWordFadeWindow(
+                    val fadeWindow = if (emphasized) {
+                        resolveWordFadeWindowSpec(
                             wordBeginMs = wordBegin,
                             wordEndMs = wordEnd,
                             leaveMs = leaveMs,
                             lineSwitchStartMs = lineSwitchStartMs,
+                            lineSwitchEndMs = lineSwitchEndMs,
                             leaveLeadMs = leaveLeadMs,
                         )
                     } else {
-                        wordEnd to wordEnd
+                        WordFadeWindow(wordEnd, wordEnd, syncedToLineSwitch = false)
                     }
+                    val fadeStart = fadeWindow.fadeStartMs
+                    val fadeEnd = fadeWindow.fadeEndMs
                     if (emphasized) {
                         anyEmphasized = true
                         if (wordBegin < firstBegin) firstBegin = wordBegin
@@ -479,6 +484,7 @@ internal object AppleLyricsCjkHighlightEngine {
                         wordEndMs = wordEnd,
                         fadeStartMs = fadeStart,
                         fadeEndMs = fadeEnd,
+                        syncedToLineSwitch = fadeWindow.syncedToLineSwitch,
                     )
                 }
                 pos = runEnd + 1
@@ -545,7 +551,7 @@ internal object AppleLyricsCjkHighlightEngine {
                 if (!span.emphasizedCjk) continue
                 val count = span.slotIndices.size
                 val emps = FloatArray(count)
-                var scaledW = 0f
+                var totalGrowth = 0f
                 for (c in 0 until count) {
                     val riseStart = span.slotBeginMs[c]
                     val fallStart: Float
@@ -567,13 +573,14 @@ internal object AppleLyricsCjkHighlightEngine {
                         fallStartMs = fallStart,
                         phaseDurationMs = phaseDur,
                         positionMs = positionMs,
+                        useSwitchCurve = span.syncedToLineSwitch,
                     )
                     emps[c] = emp
                     val slotW = plan.slots[span.slotIndices[c]].width
-                    scaledW += slotW * (1f + (span.peakScale - 1f) * emp)
+                    totalGrowth += slotW * (span.peakScale - 1f) * emp
                 }
                 spanEmphases[i] = emps
-                val expansion = ((scaledW - span.width) * 0.5f).coerceAtLeast(0f)
+                val expansion = (totalGrowth * 0.5f).coerceAtLeast(0f)
                 leftExp[i] = expansion
                 rightExp[i] = expansion
             }
@@ -623,28 +630,52 @@ internal object AppleLyricsCjkHighlightEngine {
                 val damp = scaleDampings[i]
                 val count = span.slotIndices.size
                 val scales = FloatArray(count)
-                var totalScaledW = 0f
+                var totalGrowth = 0f
                 for (c in 0 until count) {
                     val sc = 1f + (span.peakScale - 1f) * emps[c] * damp
                     scales[c] = sc
-                    totalScaledW += plan.slots[span.slotIndices[c]].width * sc
+                    totalGrowth += plan.slots[span.slotIndices[c]].width * (sc - 1f)
                 }
 
-                val runDstLeft = span.centerX - totalScaledW * 0.5f + shift
-                val runDstRight = span.centerX + totalScaledW * 0.5f + shift
+                val runDstLeft = span.restLeft - totalGrowth * 0.5f + shift
+                val runDstRight = span.restRight + totalGrowth * 0.5f + shift
                 val runW = (runDstRight - runDstLeft).coerceAtLeast(0.5f)
 
-                var cursor = span.centerX - totalScaledW * 0.5f
-                for (c in 0 until count) {
+                val xOrder = IntArray(count) { it }
+                var xSorted = true
+                for (c in 1 until count) {
+                    if (plan.slots[span.slotIndices[c]].restLeft < plan.slots[span.slotIndices[c - 1]].restLeft) {
+                        xSorted = false
+                        break
+                    }
+                }
+                if (!xSorted) {
+                    for (c in 1 until count) {
+                        val key = xOrder[c]
+                        val keyLeft = plan.slots[span.slotIndices[key]].restLeft
+                        var j = c - 1
+                        while (j >= 0 && plan.slots[span.slotIndices[xOrder[j]]].restLeft > keyLeft) {
+                            xOrder[j + 1] = xOrder[j]
+                            j--
+                        }
+                        xOrder[j + 1] = key
+                    }
+                }
+
+                // 保留词内各字原本的静止态水平空隙（例如未合并的发音组间隔），仅按各字实际增宽向外推开，
+                // 彻底避免 scale==1 时把跨空隙字强行拉到一起导致“闪现合并、唱完又分开”。
+                var accumGrowthBefore = 0f
+                for (k in 0 until count) {
+                    val c = xOrder[k]
                     val slotIdx = span.slotIndices[c]
                     val slot = plan.slots[slotIdx]
                     val sc = scales[c]
-                    val scaledW = slot.width * sc
-                    val targetCenter = cursor + scaledW * 0.5f
-                    val tx = (targetCenter - slot.centerX) + shift
-                    cursor += scaledW
+                    val growth = slot.width * (sc - 1f)
+                    val tx = (accumGrowthBefore + growth * 0.5f - totalGrowth * 0.5f) + shift
+                    accumGrowthBefore += growth
+                    val targetCenter = slot.centerX + tx
 
-                    val normCenterX = (((targetCenter + shift) - runDstLeft) / runW).coerceIn(0f, 1f)
+                    val normCenterX = ((targetCenter - runDstLeft) / runW).coerceIn(0f, 1f)
                     val g0 = CjkLyricsHighlightPolicy.highlightSpatialFactor(
                         span.wordBeginMs, span.wordEndMs, 0f, positionMs, line.isRtl, span.fadeStartMs, span.fadeEndMs,
                     )
@@ -729,33 +760,71 @@ internal object AppleLyricsCjkHighlightEngine {
         return ((colors[last] ushr 24) and 0xFF).toFloat()
     }
 
+    /** Apple Music 7.1.0 (1635) `kka.g0` 整行缩回与 `ty9` 滚动共用的 `xq4.j = PathInterpolator(0.4, 0.1, 0.0, 1.0)`。 */
+    private const val APPLE_SWITCH_CURVE_X1 = 0.4f
+    private const val APPLE_SWITCH_CURVE_Y1 = 0.1f
+    private const val APPLE_SWITCH_CURVE_X2 = 0.0f
+    private const val APPLE_SWITCH_CURVE_Y2 = 1.0f
+
+    internal data class WordFadeWindow(
+        val fadeStartMs: Float,
+        val fadeEndMs: Float,
+        val syncedToLineSwitch: Boolean,
+    )
+
+    internal fun appleSwitchEase(value: Float): Float {
+        val x = value.coerceIn(0f, 1f)
+        if (x == 0f || x == 1f) return x
+        var lo = 0f
+        var hi = 1f
+        repeat(20) {
+            val mid = (lo + hi) * 0.5f
+            val inv = 1f - mid
+            val bx = 3f * inv * inv * mid * APPLE_SWITCH_CURVE_X1 +
+                3f * inv * mid * mid * APPLE_SWITCH_CURVE_X2 +
+                mid * mid * mid
+            if (bx < x) lo = mid else hi = mid
+        }
+        val t = (lo + hi) * 0.5f
+        val inv = 1f - t
+        return (3f * inv * inv * t * APPLE_SWITCH_CURVE_Y1 +
+            3f * inv * t * t * APPLE_SWITCH_CURVE_Y2 +
+            t * t * t).coerceIn(0f, 1f)
+    }
+
     /**
-     * 解析单个强化 CJK 词的退光与缩回窗口 `[fadeStartMs, fadeEndMs]`：
-     * - 未提供 `leaveMs` 或行间空档充裕（`leaveMs - leaveLeadMs >= wordEndMs + 600ms`）：
-     *   保持 `wordEndMs .. wordEndMs + 600ms`（句中词、长间隙与进间奏行不受影响）。
-     * - 紧邻/中等间隙连句（`wordBeginMs < targetEnd < wordEndMs + 600ms`）：
-     *   终点对齐至 `leaveMs - leaveLeadMs`（与 Apple Music 切句上移动画完成同帧归位）；
-     *   当提供 `lineSwitchStartMs`（原生整行缩放启动时刻 `t_switch + 50ms`）时，起点与切句动作同步起步，
-     *   且保底不早于 `wordBeginMs + minRise`、不晚于 `wordEndMs`，配合 C2 `smootherStep` 全程随切句平滑缩回。
+     * 解析单个强化 CJK 词的退光与缩回窗口 `[fadeStartMs, fadeEndMs]` 及是否受切句同步约束：
+     * - 未提供切句边界或自然退光终点 `wordEndMs + 600ms <= targetEnd`：
+     *   保持 `[wordEndMs .. wordEndMs + 600ms]` 与 C2 `smootherStep`（句中词、长间隙与进间奏行不受影响）；
+     * - 跨切句句尾词（`wordBeginMs < targetEnd < wordEndMs + 600ms`）：
+     *   终点对齐至 `minOf(lineSwitchEndMs, leaveMs - leaveLeadMs)`（即 `t_switch + 360ms` 内，严丝合缝在
+     *   Apple Music `kka.g0` 整行缩回完成前收拢），起点直接对齐 `lineSwitchStartMs`（`t_switch`，取消
+     *   `50ms` 死等，早于 `t_switch` 结束的词则从 `wordEndMs` 起步），并标记 `syncedToLineSwitch = true`
+     *   启用无平坦死区的平滑曲线 `CjkLyricsHighlightPolicy.ease`，消除句末先停顿再骤收感。
      */
-    internal fun resolveWordFadeWindow(
+    internal fun resolveWordFadeWindowSpec(
         wordBeginMs: Float,
         wordEndMs: Float,
         leaveMs: Float?,
         lineSwitchStartMs: Float? = null,
+        lineSwitchEndMs: Float? = null,
         leaveLeadMs: Float = CjkLyricsHighlightPolicy.TRAIL_LEAVE_MARGIN_MS,
-    ): Pair<Float, Float> {
+    ): WordFadeWindow {
         val defaultEnd = wordEndMs + CjkLyricsHighlightPolicy.HIGHLIGHT_TRAIL_FADE_MS
-        if (leaveMs == null || !leaveMs.isFinite()) {
-            return wordEndMs to defaultEnd
-        }
         val safeLead = leaveLeadMs.coerceAtLeast(CjkLyricsHighlightPolicy.TRAIL_LEAVE_MARGIN_MS)
-        val targetEnd = leaveMs - safeLead
+        val leaveTarget = leaveMs?.takeIf { it.isFinite() }?.let { it - safeLead }
+        val switchTarget = lineSwitchEndMs?.takeIf { it.isFinite() }
+        val targetEnd = when {
+            switchTarget != null && leaveTarget != null -> minOf(switchTarget, leaveTarget)
+            switchTarget != null -> switchTarget
+            leaveTarget != null -> leaveTarget
+            else -> return WordFadeWindow(wordEndMs, defaultEnd, syncedToLineSwitch = false)
+        }
         if (targetEnd <= wordBeginMs) {
-            return wordBeginMs to wordBeginMs
+            return WordFadeWindow(wordBeginMs, wordBeginMs, syncedToLineSwitch = true)
         }
         if (targetEnd >= defaultEnd) {
-            return wordEndMs to defaultEnd
+            return WordFadeWindow(wordEndMs, defaultEnd, syncedToLineSwitch = false)
         }
         val avail = (targetEnd - wordBeginMs).coerceAtLeast(0f)
         val nominalRise = minOf(
@@ -763,38 +832,75 @@ internal object AppleLyricsCjkHighlightEngine {
             (wordEndMs - wordBeginMs).coerceAtLeast(1f) * 0.25f,
         ).coerceAtLeast(1f)
         val minRise = minOf(nominalRise, avail * 0.30f)
-        val defaultStart = maxOf(
-            minOf(wordEndMs, leaveMs - CjkLyricsHighlightPolicy.DEFAULT_FILL_SETTLE_MS) +
-                CjkLyricsHighlightPolicy.TRAIL_ACTIVE_LEAD_OFFSET_MS,
-            targetEnd - CjkLyricsHighlightPolicy.HIGHLIGHT_TRAIL_FADE_MS,
-        )
-        val syncedStart = if (lineSwitchStartMs != null && lineSwitchStartMs.isFinite()) {
-            minOf(defaultStart, lineSwitchStartMs)
+
+        val fadeStart = if (lineSwitchStartMs != null && lineSwitchStartMs.isFinite()) {
+            if (wordEndMs >= lineSwitchStartMs) {
+                // 切句启动时仍在唱的句尾词：直接从切句起点（t_switch）温和起收，不额外死等 50ms。
+                maxOf(
+                    lineSwitchStartMs,
+                    targetEnd - CjkLyricsHighlightPolicy.HIGHLIGHT_TRAIL_FADE_MS,
+                    wordBeginMs + minRise,
+                ).coerceAtMost(targetEnd)
+            } else {
+                // 切句前已唱完的次尾词：自然从 wordEndMs 起收，仅温和裁齐终点。
+                maxOf(
+                    wordEndMs,
+                    targetEnd - CjkLyricsHighlightPolicy.HIGHLIGHT_TRAIL_FADE_MS,
+                    wordBeginMs + minRise,
+                ).coerceAtMost(targetEnd)
+            }
         } else {
-            defaultStart
-        }
-        val fadeStart = minOf(
-            wordEndMs,
-            maxOf(
-                syncedStart,
+            val baseLeave = leaveMs?.takeIf { it.isFinite() } ?: (targetEnd + safeLead)
+            val defaultStart = maxOf(
+                minOf(wordEndMs, baseLeave - CjkLyricsHighlightPolicy.DEFAULT_FILL_SETTLE_MS) +
+                    CjkLyricsHighlightPolicy.TRAIL_ACTIVE_LEAD_OFFSET_MS,
                 targetEnd - CjkLyricsHighlightPolicy.HIGHLIGHT_TRAIL_FADE_MS,
-                wordBeginMs + minRise,
-            ),
-        ).coerceAtMost(targetEnd)
-        return fadeStart to targetEnd
+            )
+            minOf(
+                wordEndMs,
+                maxOf(
+                    defaultStart,
+                    targetEnd - CjkLyricsHighlightPolicy.HIGHLIGHT_TRAIL_FADE_MS,
+                    wordBeginMs + minRise,
+                ),
+            ).coerceAtMost(targetEnd)
+        }
+        return WordFadeWindow(fadeStart, targetEnd, syncedToLineSwitch = true)
+    }
+
+    internal fun resolveWordFadeWindow(
+        wordBeginMs: Float,
+        wordEndMs: Float,
+        leaveMs: Float?,
+        lineSwitchStartMs: Float? = null,
+        leaveLeadMs: Float = CjkLyricsHighlightPolicy.TRAIL_LEAVE_MARGIN_MS,
+        lineSwitchEndMs: Float? = null,
+    ): Pair<Float, Float> {
+        val spec = resolveWordFadeWindowSpec(
+            wordBeginMs = wordBeginMs,
+            wordEndMs = wordEndMs,
+            leaveMs = leaveMs,
+            lineSwitchStartMs = lineSwitchStartMs,
+            lineSwitchEndMs = lineSwitchEndMs,
+            leaveLeadMs = leaveLeadMs,
+        )
+        return spec.fadeStartMs to spec.fadeEndMs
     }
 
     /**
      * 评估单个强化字槽位的缩放强度 `[0, 1]`：
      * - 抬升段沿用 `CjkLyricsHighlightPolicy.ease` 保持灵敏起势；
-     * - 回落段采用 C2 连续 `1 - smootherStep`（起点斜率为 0），与空间退光曲线严格同步，
-     *   避免 `1 - ease` 在回落首 30% 骤降 52% 造成的“切句前突然缩回”观感。
+     * - 句中自然回落采用 C2 连续 `1 - smootherStep`（起点斜率为 0）；
+     * - 切句同步回落（`useSwitchCurve = true`）采用无平坦死区的平滑曲线
+     *   `1 - CjkLyricsHighlightPolicy.ease`（`cubicBezier(0.25, 0.1, 0.25, 1.0)`），
+     *   首帧即温和起收（消除句末先停顿 100ms 再骤降的顿挫感）并在切句完成前顺滑归零。
      */
     internal fun evaluateWordEmphasis(
         riseStartMs: Float,
         fallStartMs: Float,
         phaseDurationMs: Float,
         positionMs: Double,
+        useSwitchCurve: Boolean = false,
     ): Float {
         if (phaseDurationMs <= 0f || positionMs <= riseStartMs) return 0f
         val p = positionMs.toFloat()
@@ -806,10 +912,81 @@ internal object AppleLyricsCjkHighlightEngine {
         val actualAtCancel = CjkLyricsHighlightPolicy.ease(cancelRiseFrac)
         val fallFrac = ((p - fallStartMs) / phaseDurationMs).coerceIn(0f, 1f)
         if (fallFrac >= 1f) return 0f
-        return actualAtCancel * (1f - CjkLyricsHighlightPolicy.smootherStep(fallFrac))
+        val easedFall = if (useSwitchCurve) {
+            CjkLyricsHighlightPolicy.ease(fallFrac)
+        } else {
+            CjkLyricsHighlightPolicy.smootherStep(fallFrac)
+        }
+        return actualAtCancel * (1f - easedFall)
     }
 
-    /** 计算 `AlphaGradientFrameLayout` 上下边缘渐隐的透明度衰减系数 `[0, 1]`。 */
+    /**
+     * `AlphaGradientFrameLayout` 上下边缘 `DST_IN` 渐隐参数快照，与 Apple Music
+     * `AlphaGradientFrameLayout.dispatchDraw` 严格一致。
+     */
+    class VerticalEdgeFadeSpec(
+        var containerHeight: Float = 0f,
+        var paddingTop: Float = 0f,
+        var paddingBottom: Float = 0f,
+        var topFadePx: Int = 0,
+        var bottomFadePx: Int = 0,
+        var topColors: IntArray? = null,
+        var topPositions: FloatArray? = null,
+        var bottomColors: IntArray? = null,
+        var bottomPositions: FloatArray? = null,
+    )
+
+    /**
+     * 按 `AlphaGradientFrameLayout` 原生多段 `DST_IN` 渐隐（`getTopFadeColors/Positions`、
+     * `getBottomFadeColors/Positions` 与 `paddingTop/Bottom`）精确计算容器纵坐标 [yInContainer]
+     * 处的透明度衰减系数 `[0, 1]`。
+     *
+     * 当播放控制栏显示时，Apple Music 的 `bottomFadeColors` 在 `[0.2775/f5, 1.0]` 区间为全透明 `0`，
+     * 本函数严格返回 `0f`，避免 HDR 叠层在底部播控区上方浮出。
+     */
+    fun evaluateVerticalEdgeFadeAtY(
+        yInContainer: Float,
+        spec: VerticalEdgeFadeSpec,
+    ): Float {
+        if (spec.containerHeight <= 0f) return 0f
+        val innerHeight = (spec.containerHeight - spec.paddingTop - spec.paddingBottom).coerceAtLeast(0f)
+        if (innerHeight <= 0f) return 0f
+
+        var factor = 1f
+        if (spec.topFadePx > 0) {
+            val topH = minOf(spec.topFadePx.toFloat(), innerHeight)
+            val topEnd = spec.paddingTop + topH
+            if (yInContainer < topEnd) {
+                val t = ((yInContainer - spec.paddingTop) / topH).coerceIn(0f, 1f)
+                val colors = spec.topColors
+                val topAlpha = if (colors != null && colors.size >= 2) {
+                    (interpolateMaskAlpha(t, colors, spec.topPositions) / 255f).coerceIn(0f, 1f)
+                } else {
+                    t
+                }
+                factor *= topAlpha
+            }
+        }
+        if (factor <= 0f) return 0f
+
+        if (spec.bottomFadePx > 0) {
+            val bottomH = minOf(spec.bottomFadePx.toFloat(), innerHeight)
+            val bottomStart = spec.paddingTop + innerHeight - bottomH
+            if (yInContainer > bottomStart) {
+                val t = ((yInContainer - bottomStart) / bottomH).coerceIn(0f, 1f)
+                val colors = spec.bottomColors
+                val bottomAlpha = if (colors != null && colors.size >= 2) {
+                    (interpolateMaskAlpha(t, colors, spec.bottomPositions) / 255f).coerceIn(0f, 1f)
+                } else {
+                    1f - t
+                }
+                factor *= bottomAlpha
+            }
+        }
+        return factor.coerceIn(0f, 1f)
+    }
+
+    /** 计算 `AlphaGradientFrameLayout` 上下边缘渐隐的透明度衰减系数 `[0, 1]`（无自定义渐隐数组时的线性等价入口）。 */
     fun computeVerticalEdgeFade(
         centerYInContainer: Float,
         containerHeight: Float,
@@ -817,6 +994,8 @@ internal object AppleLyricsCjkHighlightEngine {
         bottomFadePx: Int,
     ): Float {
         if (containerHeight <= 0f) return 0f
+        if (centerYInContainer <= 0f && topFadePx > 0) return 0f
+        if (centerYInContainer >= containerHeight && bottomFadePx > 0) return 0f
         val topFade = if (topFadePx > 0) {
             (centerYInContainer / topFadePx.toFloat()).coerceIn(0f, 1f)
         } else {

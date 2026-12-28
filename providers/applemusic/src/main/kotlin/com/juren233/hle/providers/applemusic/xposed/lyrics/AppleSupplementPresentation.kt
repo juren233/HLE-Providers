@@ -688,12 +688,73 @@ internal fun AppleLyricsSupplementHooks.overridesNativePronunciation(songId: Str
     isAlwaysShowSourceSwitchEnabled() &&
         nativeOnlineTranslationStore.pronunciationOverridesNative(songId)
 
+internal object AppleHideMandarinPronunciationCache {
+    private const val PREF_TTL_MS = 500L
+    private const val DECISION_TTL_MS = 500L
+
+    @Volatile
+    private var lastPrefReadUptimeMs: Long = 0L
+
+    @Volatile
+    private var cachedPrefEnabled: Boolean = false
+
+    @Volatile
+    private var lastDecisionUptimeMs: Long = 0L
+
+    @Volatile
+    private var lastDecisionSongId: String? = null
+
+    @Volatile
+    private var lastDecisionResult: Boolean = false
+
+    fun invalidate() {
+        lastPrefReadUptimeMs = 0L
+        lastDecisionUptimeMs = 0L
+        lastDecisionSongId = null
+    }
+
+    fun readPrefCached(readNow: () -> Boolean): Boolean {
+        val now = runCatching { SystemClock.uptimeMillis() }.getOrDefault(0L)
+        if (now > 0L && lastPrefReadUptimeMs > 0L && now - lastPrefReadUptimeMs < PREF_TTL_MS) {
+            return cachedPrefEnabled
+        }
+        return readNow().also { value ->
+            cachedPrefEnabled = value
+            if (now > 0L) lastPrefReadUptimeMs = now
+        }
+    }
+
+    fun getDecisionIfFresh(songId: String?): Boolean? {
+        if (songId == null) return null
+        val now = runCatching { SystemClock.uptimeMillis() }.getOrDefault(0L)
+        if (now > 0L &&
+            lastDecisionUptimeMs > 0L &&
+            now - lastDecisionUptimeMs < DECISION_TTL_MS &&
+            lastDecisionSongId == songId
+        ) {
+            return lastDecisionResult
+        }
+        return null
+    }
+
+    fun putDecision(songId: String?, result: Boolean) {
+        if (songId == null) return
+        val now = runCatching { SystemClock.uptimeMillis() }.getOrDefault(0L)
+        if (now <= 0L) return
+        lastDecisionSongId = songId
+        lastDecisionResult = result
+        lastDecisionUptimeMs = now
+    }
+}
+
 internal fun AppleLyricsSupplementHooks.isHideMandarinPinyinEnabled(): Boolean {
     val prefs = contentUiLanguagePrefs ?: return false
-    return prefs.getBoolean(
-        AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_HIDE_MANDARIN_PINYIN,
-        AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_HIDE_MANDARIN_PINYIN,
-    )
+    return AppleHideMandarinPronunciationCache.readPrefCached {
+        prefs.getBoolean(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_HIDE_MANDARIN_PINYIN,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_HIDE_MANDARIN_PINYIN,
+        )
+    }
 }
 
 
@@ -706,6 +767,9 @@ internal fun AppleLyricsSupplementHooks.shouldHideMandarinPronunciation(
     if (!isHideMandarinPinyinEnabled()) return false
     val lyricContext = lyricObject?.let(pronunciationState::contextFor)
     val resolvedSongId = songId ?: lyricContext?.songId ?: currentAppleLyricsSongId
+    if (pronunciationLanguages.isEmpty() && lyricContext == null) {
+        AppleHideMandarinPronunciationCache.getDecisionIfFresh(resolvedSongId)?.let { return it }
+    }
     val genre = resolvedSongId?.let { id ->
         sequenceOf(MediaMetadataCache.getMetadataById(id)?.genre)
             .plus(
@@ -726,9 +790,13 @@ internal fun AppleLyricsSupplementHooks.shouldHideMandarinPronunciation(
             addAll(pronunciationState.languages(id).orEmpty())
         }
     }.map(String::trim).filter(String::isNotEmpty).distinct()
-    return ApplePronunciationVisibilityPolicy.shouldHide(
+    val result = ApplePronunciationVisibilityPolicy.shouldHide(
         genre = genre,
         pronunciationLanguages = resolvedPronunciationLanguages,
         hideMandarinPinyin = true,
     )
+    if (pronunciationLanguages.isEmpty() && lyricContext == null) {
+        AppleHideMandarinPronunciationCache.putDecision(resolvedSongId, result)
+    }
+    return result
 }

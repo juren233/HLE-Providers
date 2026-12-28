@@ -114,8 +114,36 @@ internal fun AppleSystemFontHooks.handleTextViewTypefaceAfterSet(
     if (appleSystemFontApplyGuard.isActive) return
     val current = view.typeface ?: return
     val requestedTypeface = requested ?: current
+    if (skipDormantAppleSystemFontView(view, requestedTypeface)) return
     val previousState = synchronized(appleSystemFontTrackedTextViews) {
         appleSystemFontTrackedTextViews[view]
+    }
+    val measurementCtx = appleSystemFontLyricsMeasurementTexts.current
+    val measurementText = measurementCtx?.text
+    // 若该视图刚由 jq0.setTypeface / applyAppleSystemFontForTextView 写入完整状态，且未更换字体或测量语境，
+    // 直接短路返回，避免覆写 appliedMode = null 引发后续 getTextMetricsParams()/setText() 缓存穿透。
+    if (previousState != null &&
+        previousState.appliedTypeface === current &&
+        requestedTypeface === current &&
+        previousState.appliedMode != null
+    ) {
+        if (measurementCtx == null) return
+        val systemFontEnabled = isFollowSystemFontEnabled()
+        val systemFontWeightEnabled = isFollowSystemFontWeightEnabled()
+        val mode = AppleSystemFontWeightPolicy.fontMode(
+            systemFontEnabled, systemFontWeightEnabled, measurementCtx.text,
+        )
+        val useSystemFont = mode == AppleSystemFontWeightPolicy.FontMode.SYSTEM
+        val useAppleWeight = mode == AppleSystemFontWeightPolicy.FontMode.APPLE_WEIGHT
+        val currentScale = if (useSystemFont || useAppleWeight) currentMiuiFontWeightScale() else -1
+        val usesCjk = if (useAppleWeight) measurementCtx.usesCjkFallback else false
+        if (previousState.appliedMode == mode &&
+            previousState.appliedScale == currentScale &&
+            previousState.appliedTextSizeBits == view.textSize.toRawBits() &&
+            (!useAppleWeight || previousState.appliedUsesCjk == usesCjk)
+        ) {
+            return
+        }
     }
     val reusedState = previousState?.takeIf { it.appliedTypeface === requestedTypeface }
     val originalTypeface = reusedState?.originalTypeface
@@ -128,9 +156,20 @@ internal fun AppleSystemFontHooks.handleTextViewTypefaceAfterSet(
     )
     val requestedWeight = reusedState?.requestedWeight ?: originalTypeface.weight
     rememberTextViewState(
-        view, originalTypeface, requestedWeight, italic, originalStyle, current,
+        view = view,
+        originalTypeface = originalTypeface,
+        requestedWeight = requestedWeight,
+        italic = italic,
+        originalStyle = originalStyle,
+        appliedTypeface = current,
     )
-    applyAppleSystemFontForTextView(view, stage = stage)
+    applyAppleSystemFontForTextView(
+        view = view,
+        textOverride = measurementText,
+        stage = stage,
+        requestLayout = measurementText == null,
+        usesCjkOverride = measurementCtx?.usesCjkFallback,
+    )
 }
 
 internal fun AppleSystemFontHooks.hookAppleComposeSystemFontWeight(

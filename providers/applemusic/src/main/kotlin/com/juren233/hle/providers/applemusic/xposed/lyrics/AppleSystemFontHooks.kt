@@ -59,6 +59,7 @@ import com.juren233.hyperlyricsenhanced.common.lyric.AppleSystemFontWeightPolicy
 import com.juren233.hyperlyricsenhanced.common.lyric.RomanizationPolicy
 import com.juren233.hyperlyricsenhanced.lyric.model.Song as LocalSong
 import com.juren233.hyperlyricsenhanced.provider.OfficialProviderCall
+import com.juren233.hyperlyricsenhanced.provider.OfficialProviderInterceptor
 import com.juren233.hle.providers.applemusic.xposed.util.extensions.ScreenStateMonitor
 import com.juren233.hle.providers.applemusic.xposed.util.extensions.inflate
 import com.juren233.hle.providers.applemusic.xposed.util.extensions.json
@@ -111,6 +112,8 @@ internal class AppleSystemFontHooks(
     internal val currentSongId: () -> String?,
     internal val nativeRawWordVectorText: (Any?) -> String?,
     internal val currentPlaybackPositionMs: () -> Long?,
+    internal val sampleRawWordVectorFontText: (Any?, Boolean) -> String? =
+        { vector, _ -> nativeRawWordVectorText(vector) },
 ) {
     internal companion object {
         const val MAX_APPLE_SYSTEM_FONT_VARIATION_CACHE_ENTRIES = 64
@@ -121,6 +124,13 @@ internal class AppleSystemFontHooks(
 
         /** Android 二进制 XML（RES_XML_TYPE=0x0003）小端首字节。 */
         const val RES_XML_FIRST_BYTE: Byte = 0x03
+
+        /**
+         * 高频框架诊断 Hook（`TextView.onDraw` / `Paint.measureText` / `ValueAnimator.getAnimatedFraction` /
+         * `Mask#b`）仅在专项排障时手动开启；默认关闭以避免 Debug 包引发 ART 对 `TextView`/`Paint`/`ValueAnimator`
+         * 大面积反优化并拖慢切句绑行。
+         */
+        const val ENABLE_VERBOSE_FRAMEWORK_DIAGNOSTICS: Boolean = false
     }
 
     internal val application: Application
@@ -164,7 +174,7 @@ internal class AppleSystemFontHooks(
         ConcurrentHashMap.newKeySet<Executable>()
     internal val appleSystemFontLyricsTemplateFieldPaths =
         ConcurrentHashMap<Class<*>, List<AppleSystemFontTemplateFieldPath>>()
-    internal val appleSystemFontLyricsMeasurementTexts = ThreadLocalStack<String>()
+    internal val appleSystemFontLyricsMeasurementTexts = ThreadLocalStack<AppleLyricsMeasurementFontContext>()
     internal val appleSystemFontApplyGuard = ThreadLocalReentryGuard()
     internal val appleSystemFontLyricsMeasureDiagnosticGuard = ThreadLocalReentryGuard()
     internal val appleSystemFontLyricsMeasureDiagnosticKeys =
@@ -175,6 +185,14 @@ internal class AppleSystemFontHooks(
         ThreadLocal<AppleLyricsGradientAnimatorSample?>()
     internal val appleLyricsGradientLastLogAt = ConcurrentHashMap<Int, Long>()
     internal val appleSystemFontDebugTraceKeys = ConcurrentHashMap.newKeySet<String>()
+    internal val appleSystemFontLastDrawDiagSig = WeakIdentityMap<TextView, Long>()
+    internal val hyperOsCjkWeightAxisCache = ConcurrentHashMap<Long, Int>()
+    @Volatile
+    internal var appleSystemFontHasReplacements: Boolean = false
+    @Volatile
+    private var cachedFollowSystemFontEnabled: Boolean? = null
+    @Volatile
+    private var cachedFollowSystemFontWeightEnabled: Boolean? = null
     internal val appleSystemFontScaleLock = Any()
     @Volatile
     internal var appleSystemFontScaleCache = 50
@@ -206,17 +224,41 @@ internal class AppleSystemFontHooks(
         resolveHyperOsFontWeightMethods()
     }
 
-    internal fun isFollowSystemFontEnabled(): Boolean =
-        contentUiLanguagePrefs?.getBoolean(
+    internal fun isFollowSystemFontEnabled(): Boolean {
+        cachedFollowSystemFontEnabled?.let { return it }
+        val prefs = contentUiLanguagePrefs
+            ?: return AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT
+        return prefs.getBoolean(
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT,
             AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT,
-        ) == true
+        ).also { cachedFollowSystemFontEnabled = it }
+    }
 
-    internal fun isFollowSystemFontWeightEnabled(): Boolean =
-        contentUiLanguagePrefs?.getBoolean(
+    internal fun isFollowSystemFontWeightEnabled(): Boolean {
+        cachedFollowSystemFontWeightEnabled?.let { return it }
+        val prefs = contentUiLanguagePrefs
+            ?: return AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT_WEIGHT
+        return prefs.getBoolean(
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT_WEIGHT,
             AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT_WEIGHT,
-        ) == true
+        ).also { cachedFollowSystemFontWeightEnabled = it }
+    }
+
+    internal fun refreshFontPreferenceCache() {
+        val prefs = contentUiLanguagePrefs ?: run {
+            cachedFollowSystemFontEnabled = null
+            cachedFollowSystemFontWeightEnabled = null
+            return
+        }
+        cachedFollowSystemFontEnabled = prefs.getBoolean(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT,
+        )
+        cachedFollowSystemFontWeightEnabled = prefs.getBoolean(
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT_WEIGHT,
+            AppleMusicPreferenceKeys.DEFAULT_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT_WEIGHT,
+        )
+    }
 
     private val systemDefaultTypefaceCache = ConcurrentHashMap<String, Typeface>()
 
@@ -298,7 +340,14 @@ internal class AppleSystemFontHooks(
         italic: Boolean,
         originalStyle: Int,
         appliedTypeface: Typeface,
+        appliedMode: AppleSystemFontWeightPolicy.FontMode? = null,
+        appliedScale: Int = -1,
+        appliedTextSizeBits: Int = 0,
+        appliedUsesCjk: Boolean = false,
     ) {
+        if (appliedTypeface !== originalTypeface) {
+            appleSystemFontHasReplacements = true
+        }
         synchronized(appleSystemFontTrackedTextViews) {
             appleSystemFontTrackedTextViews[view] = AppleSystemFontTextViewState(
                 originalTypeface = originalTypeface,
@@ -306,16 +355,23 @@ internal class AppleSystemFontHooks(
                 italic = italic,
                 originalStyle = originalStyle,
                 appliedTypeface = appliedTypeface,
+                appliedMode = appliedMode,
+                appliedScale = appliedScale,
+                appliedTextSizeBits = appliedTextSizeBits,
+                appliedUsesCjk = appliedUsesCjk,
             )
         }
     }
 
     fun refreshAppleSystemFont() {
+        refreshFontPreferenceCache()
         mainHandler.post {
+            refreshFontPreferenceCache()
             val systemFontEnabled = isFollowSystemFontEnabled()
             val systemFontWeightEnabled = isFollowSystemFontWeightEnabled()
             appleSystemFontVariationCache.clear()
             systemDefaultTypefaceCache.clear()
+            hyperOsCjkWeightAxisCache.clear()
             if (systemFontWeightEnabled || systemFontEnabled) {
                 currentMiuiFontWeightScale(forceRefresh = true)
             }
@@ -484,85 +540,131 @@ internal class AppleSystemFontHooks(
                 Typeface::class.java,
                 Int::class.javaPrimitiveType,
             ).apply { isAccessible = true }
-            hookRegistrar.installArgumentRewriteHook(styledTypeface) { chain ->
-                if (appleSystemFontApplyGuard.isActive) {
-                    return@installArgumentRewriteHook null
-                }
-                val view = chain.thisObject as? TextView
-                    ?: return@installArgumentRewriteHook null
-                val requested = chain.args.getOrNull(0) as? Typeface
-                    ?: return@installArgumentRewriteHook null
-                if (skipDormantAppleSystemFontView(view, requested)) {
-                    return@installArgumentRewriteHook null
-                }
-                val requestedStyle = (chain.args.getOrNull(1) as? Number)?.toInt()
-                    ?: Typeface.NORMAL
-                val previousState = synchronized(appleSystemFontTrackedTextViews) {
-                    appleSystemFontTrackedTextViews[view]
-                }
-                val originalTypeface = resolveTextViewOriginalTypeface(view, requested)
-                val systemFontEnabled = isFollowSystemFontEnabled()
-                val systemFontWeightEnabled = isFollowSystemFontWeightEnabled()
-                if (!AppleSystemFontWeightPolicy.shouldReplaceTextContent(view.text)) {
-                    return@installArgumentRewriteHook null
-                }
-                val reusedState = previousState?.takeIf {
-                    it.appliedTypeface === requested && requestedStyle == Typeface.NORMAL
-                }
-                val bold = requestedStyle and Typeface.BOLD != 0
-                val italic = reusedState?.italic ?: (
-                    originalTypeface.isItalic ||
-                        requestedStyle and Typeface.ITALIC != 0
-                    )
-                val requestedWeight = reusedState?.requestedWeight ?: if (bold) {
-                    maxOf(originalTypeface.weight, 700)
-                } else {
-                    originalTypeface.weight
-                }
-                val replacement = when {
-                    systemFontEnabled -> createSystemDefaultTypeface(requestedWeight, italic, view.textSize)
-                    systemFontWeightEnabled ->
-                        createAppleWeightAdjustedTypeface(
-                            original = originalTypeface,
+            hookRegistrar.installInterceptor(
+                styledTypeface,
+                object : OfficialProviderInterceptor {
+                    override fun intercept(call: OfficialProviderCall): Any? {
+                        if (appleSystemFontApplyGuard.isActive) {
+                            return call.proceed()
+                        }
+                        val view = call.thisObject as? TextView
+                            ?: return call.proceed()
+                        val requested = call.args.getOrNull(0) as? Typeface
+                            ?: return call.proceed()
+                        if (skipDormantAppleSystemFontView(view, requested)) {
+                            return call.proceed()
+                        }
+                        val requestedStyle = (call.args.getOrNull(1) as? Number)?.toInt()
+                            ?: Typeface.NORMAL
+                        val previousState = synchronized(appleSystemFontTrackedTextViews) {
+                            appleSystemFontTrackedTextViews[view]
+                        }
+                        val originalTypeface = resolveTextViewOriginalTypeface(view, requested)
+                        val systemFontEnabled = isFollowSystemFontEnabled()
+                        val systemFontWeightEnabled = isFollowSystemFontWeightEnabled()
+                        val measurementCtx = appleSystemFontLyricsMeasurementTexts.current
+                        val content = measurementCtx?.text ?: view.text
+                        if (measurementCtx == null &&
+                            !AppleSystemFontWeightPolicy.shouldReplaceTextContent(content)
+                        ) {
+                            return call.proceed()
+                        }
+                        val mode = AppleSystemFontWeightPolicy.fontMode(
+                            systemFontEnabled, systemFontWeightEnabled, content,
+                        )
+                        val useSystemFont = mode == AppleSystemFontWeightPolicy.FontMode.SYSTEM
+                        val useAppleWeight = mode == AppleSystemFontWeightPolicy.FontMode.APPLE_WEIGHT
+                        val textSizePx = view.textSize
+                        val textSizeBits = textSizePx.toRawBits()
+                        val currentScale = if (useSystemFont || useAppleWeight) currentMiuiFontWeightScale() else -1
+                        val usesCjk = if (useAppleWeight) {
+                            measurementCtx?.usesCjkFallback
+                                ?: AppleSystemFontWeightPolicy.shouldUseSystemCjkFallback(content)
+                        } else {
+                            false
+                        }
+                        val reusedState = previousState?.takeIf {
+                            it.appliedTypeface === requested && requestedStyle == Typeface.NORMAL
+                        }
+                        if (reusedState != null &&
+                            reusedState.appliedMode == mode &&
+                            reusedState.appliedScale == currentScale &&
+                            reusedState.appliedTextSizeBits == textSizeBits &&
+                            (!useAppleWeight || reusedState.appliedUsesCjk == usesCjk)
+                        ) {
+                            return appleSystemFontApplyGuard.run { call.proceed() }
+                        }
+                        val bold = requestedStyle and Typeface.BOLD != 0
+                        val italic = reusedState?.italic ?: (
+                            originalTypeface.isItalic ||
+                                requestedStyle and Typeface.ITALIC != 0
+                            )
+                        val requestedWeight = reusedState?.requestedWeight ?: if (bold) {
+                            maxOf(originalTypeface.weight, 700)
+                        } else {
+                            originalTypeface.weight
+                        }
+                        val replacement = when {
+                            useSystemFont -> createSystemDefaultTypeface(requestedWeight, italic, textSizePx)
+                            useAppleWeight ->
+                                createAppleWeightAdjustedTypeface(
+                                    original = originalTypeface,
+                                    requestedWeight = requestedWeight,
+                                    italic = italic,
+                                    text = content,
+                                    textSizePx = textSizePx,
+                                    usesCjkOverride = usesCjk,
+                                )
+                            else -> originalTypeface
+                        }
+                        rememberTextViewState(
+                            view = view,
+                            originalTypeface = originalTypeface,
                             requestedWeight = requestedWeight,
                             italic = italic,
-                            textView = view,
+                            originalStyle = reusedState?.originalStyle ?: requestedStyle,
+                            appliedTypeface = replacement,
+                            appliedMode = mode,
+                            appliedScale = currentScale,
+                            appliedTextSizeBits = textSizeBits,
+                            appliedUsesCjk = usesCjk,
                         )
-                    else -> originalTypeface
-                }
-                rememberTextViewState(
-                    view = view,
-                    originalTypeface = originalTypeface,
-                    requestedWeight = requestedWeight,
-                    italic = italic,
-                    originalStyle = reusedState?.originalStyle ?: requestedStyle,
-                    appliedTypeface = replacement,
-                )
-                if (!systemFontEnabled && !systemFontWeightEnabled) {
-                    return@installArgumentRewriteHook if (requested === replacement) {
-                        null
-                    } else {
-                        arrayOf(replacement, requestedStyle)
+                        val rewrittenArgs: Array<Any?>? = when {
+                            !useSystemFont && !useAppleWeight -> if (requested === replacement) {
+                                null
+                            } else {
+                                arrayOf(replacement, requestedStyle)
+                            }
+                            useSystemFont -> if (
+                                requested === replacement && requestedStyle == Typeface.NORMAL
+                            ) {
+                                null
+                            } else {
+                                arrayOf(replacement, Typeface.NORMAL)
+                            }
+                            else -> {
+                                logAppleSystemFontReplacement(
+                                    stage = "custom_text_view_style",
+                                    resourceName = null,
+                                    original = originalTypeface,
+                                    replacement = replacement,
+                                    requestedWeight = requestedWeight,
+                                )
+                                if (requested === replacement && requestedStyle == Typeface.NORMAL) {
+                                    null
+                                } else {
+                                    arrayOf(replacement, Typeface.NORMAL)
+                                }
+                            }
+                        }
+                        // 在重入守卫内放行 super.setTypeface，阻断内层 TextView.setTypeface 再次进入
+                        // handleTextViewTypefaceAfterSet 重复查表与扫描文本。
+                        return appleSystemFontApplyGuard.run {
+                            if (rewrittenArgs != null) call.proceed(rewrittenArgs) else call.proceed()
+                        }
                     }
-                }
-                if (systemFontEnabled) {
-                    return@installArgumentRewriteHook if (
-                        requested === replacement && requestedStyle == Typeface.NORMAL
-                    ) {
-                        null
-                    } else {
-                        arrayOf(replacement, Typeface.NORMAL)
-                    }
-                }
-                logAppleSystemFontReplacement(
-                    stage = "custom_text_view_style",
-                    resourceName = null,
-                    original = originalTypeface,
-                    replacement = replacement,
-                    requestedWeight = requestedWeight,
-                )
-                arrayOf(replacement, Typeface.NORMAL)
-            }
+                },
+            )
             installedHooks += "CustomTextView.setTypeface(style)"
         }.onFailure { throwable ->
             failedHooks += "CustomTextView.setTypeface(style):${throwable.javaClass.simpleName}"
@@ -575,8 +677,11 @@ internal class AppleSystemFontHooks(
                 TextView.BufferType::class.java,
             ).apply { isAccessible = true }
             hookRegistrar.installHook(setText, after = { chain, _ ->
-                val view = chain.thisObject as? TextView ?: return@installHook
                 val text = chain.args.firstOrNull() as? CharSequence
+                // 空文本不绘制任何字形；直接早退可避免 TextView.<init> / CustomTextView.<init> 在
+                // kka.Y/Z 测量语境下把刚设好的 CJK 字体打回非 CJK 并触发 requestLayout/invalidate。
+                if (text.isNullOrEmpty()) return@installHook
+                val view = chain.thisObject as? TextView ?: return@installHook
                 applyAppleSystemFontForTextView(
                     view = view,
                     textOverride = text,
@@ -589,27 +694,6 @@ internal class AppleSystemFontHooks(
         }
 
         runCatching {
-            val customSetText = customTextViewClass?.getDeclaredMethod(
-                customTextViewMember(AppleMusicRuntimeMember.CUSTOM_TEXT_VIEW_SET_TEXT_METHOD),
-                CharSequence::class.java,
-                TextView.BufferType::class.java,
-            )?.apply { isAccessible = true }
-                ?: error("CustomTextView.setText(CharSequence,BufferType) unavailable")
-            hookRegistrar.installHook(customSetText, after = { chain, _ ->
-                val view = chain.thisObject as? TextView ?: return@installHook
-                val text = chain.args.firstOrNull() as? CharSequence
-                applyAppleSystemFontForTextView(
-                    view = view,
-                    textOverride = text,
-                    stage = "custom_text_view_set_text",
-                )
-            })
-            installedHooks += "CustomTextView.setText(CharSequence,BufferType)"
-        }.onFailure { throwable ->
-            failedHooks += "CustomTextView.setText(CharSequence,BufferType):${throwable.javaClass.simpleName}"
-        }
-
-        runCatching {
             val futureOwner = customTextViewClass?.superclass
                 ?: error("CustomTextView Future owner unavailable")
             val futureField = futureOwner.declaredFields.firstOrNull { field ->
@@ -619,29 +703,31 @@ internal class AppleSystemFontHooks(
             val resolveMethodName = customTextViewMemberOrNull(
                 AppleMusicRuntimeMember.CUSTOM_TEXT_VIEW_FUTURE_RESOLVE_METHOD
             )
-            // 不依赖 JADX 的 p301q.A 展示包名，只从真实 CustomTextView superclass 取 Future 解析方法；
-            // 1629+ R8 将无参解析内联进 onMeasure(II)/getText() 时，改用这两处读取入口。
-            val resolverExecutables = if (resolveMethodName != null) {
-                listOf(
-                    futureOwner.declaredMethods.firstOrNull { method ->
-                        method.name == resolveMethodName &&
-                            method.parameterCount == 0 &&
-                            method.returnType == Void.TYPE
-                    } ?: error("CustomTextView Future resolver f() unavailable")
-                )
-            } else {
-                listOf(
-                    futureOwner.getDeclaredMethod("onMeasure", Integer.TYPE, Integer.TYPE),
-                    futureOwner.getDeclaredMethod("getText"),
-                )
-            }
-            resolverExecutables.forEach { resolveFuture ->
+            // 仅在旧版存在独立无参 Future 解析方法时 Hook；1629+ 内联进 jq0.onMeasure()/getText() 后
+            // 解析完 Future 必然同步调用 setText(PrecomputedText) -> TextView.setText，无需再 Hook
+            // 高频 onMeasure/getText（此前单次切句绑行触发 800+ 次无用拦截）。
+            if (resolveMethodName != null) {
+                val resolveFuture = futureOwner.declaredMethods.firstOrNull { method ->
+                    method.name == resolveMethodName &&
+                        method.parameterCount == 0 &&
+                        method.returnType == Void.TYPE
+                } ?: error("CustomTextView Future resolver f() unavailable")
                 resolveFuture.isAccessible = true
                 hookRegistrar.installScopedHook(
                     executable = resolveFuture,
-                    enter = { chain ->
-                        val view = chain.thisObject as? TextView ?: return@installScopedHook false
-                        runCatching { futureField.get(view) != null }.getOrDefault(false)
+                    enter = enter@{ chain ->
+                        val view = chain.thisObject as? TextView ?: return@enter false
+                        if (!isFollowSystemFontEnabled() &&
+                            !isFollowSystemFontWeightEnabled() &&
+                            !appleSystemFontHasReplacements
+                        ) {
+                            return@enter false
+                        }
+                        try {
+                            futureField.get(view) != null
+                        } catch (_: Throwable) {
+                            false
+                        }
                     },
                     after = { chain, _ ->
                         val view = chain.thisObject as? TextView ?: return@installScopedHook
@@ -652,11 +738,9 @@ internal class AppleSystemFontHooks(
                     },
                     exit = { Unit },
                 )
-            }
-            installedHooks += if (resolveMethodName != null) {
-                "CustomTextView.FutureResolver"
+                installedHooks += "CustomTextView.FutureResolver"
             } else {
-                "CustomTextView.FutureResolverInline"
+                installedHooks += "CustomTextView.FutureResolverViaSetText"
             }
         }.onFailure { throwable ->
             failedHooks += "CustomTextView.FutureResolver:${throwable.javaClass.simpleName}"
@@ -667,15 +751,16 @@ internal class AppleSystemFontHooks(
                 "getTextMetricsParams"
             ).apply { isAccessible = true }
             hookRegistrar.installHook(getTextMetricsParams, before = { chain ->
-                val measurementText = appleSystemFontLyricsMeasurementTexts.current
+                val measurementCtx = appleSystemFontLyricsMeasurementTexts.current
                     ?: return@installHook
                 val view = chain.thisObject as? TextView ?: return@installHook
                 // Apple 创建 PrecomputedText Future 前必须先固定最终字体，否则 Future 会缓存旧字宽。
                 applyAppleSystemFontForTextView(
                     view = view,
-                    textOverride = measurementText,
+                    textOverride = measurementCtx.text,
                     stage = "lyrics_text_metrics",
                     requestLayout = false,
+                    usesCjkOverride = measurementCtx.usesCjkFallback,
                 )
             })
             installedHooks += "TextView.getTextMetricsParams"
@@ -697,7 +782,7 @@ internal class AppleSystemFontHooks(
             failedHooks = failedHooks,
         )
 
-        if (AppleProviderEnvironment.diagnosticsEnabled) {
+        if (AppleProviderEnvironment.diagnosticsEnabled && ENABLE_VERBOSE_FRAMEWORK_DIAGNOSTICS) {
             runCatching {
                 val onDraw = TextView::class.java.getDeclaredMethod(
                     "onDraw",

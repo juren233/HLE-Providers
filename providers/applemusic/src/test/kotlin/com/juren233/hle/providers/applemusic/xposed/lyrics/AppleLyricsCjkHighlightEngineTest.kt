@@ -121,6 +121,55 @@ class AppleLyricsCjkHighlightEngineTest {
     }
 
     @Test
+    fun `evaluateVerticalEdgeFadeAtY matches Apple Music AlphaGradientFrameLayout multi-stop playback controls mask`() {
+        // 复现 PlayerLyricsViewFragment.X1() 播控栏显示态渐变：
+        // containerHeight=2200, topFade=154 (7%), bottomControls=800 (f4=0.3636),
+        // bottomFade = 800 + 0.2775*2200 = 1410, f5 = 0.3636 + 0.2775 = 0.6411,
+        // bottomPositions = [0, 0.24/f5, 0.2775/f5, 1.0], bottomColors = [255, 13, 0, 0]。
+        val h = 2200f
+        val topFade = 154
+        val controlsH = 800f
+        val f4 = controlsH / h
+        val f5 = f4 + 0.2775f
+        val bottomFade = (controlsH + h * 0.2775f).toInt()
+        val controlsVisibleSpec = AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec(
+            containerHeight = h,
+            paddingTop = 0f,
+            paddingBottom = 0f,
+            topFadePx = topFade,
+            bottomFadePx = bottomFade,
+            topColors = intArrayOf(0x00000000, 0xFF000000.toInt()),
+            topPositions = floatArrayOf(0f, 1f),
+            bottomColors = intArrayOf(0xFF000000.toInt(), (13 shl 24), 0x00000000, 0x00000000),
+            bottomPositions = floatArrayOf(0f, 0.24f / f5, 0.2775f / f5, 1f),
+        )
+
+        // 中部可视区完全不衰减
+        assertEquals(1f, AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(500f, controlsVisibleSpec), 0.001f)
+        // 顶部 50% 渐隐带
+        assertEquals(0.5f, AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(77f, controlsVisibleSpec), 0.01f)
+        // 播控栏上沿（y = h - controlsH = 1400）：到达 0.2775/f5，彻底为 0
+        assertEquals(0f, AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(1400f, controlsVisibleSpec), 0.005f)
+        // 播控栏进度条/播放按钮区域（y = 1650、1900）：旧线性算法误算 0.39 / 0.21 导致浮层，新算法严格为 0
+        assertEquals(0f, AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(1650f, controlsVisibleSpec), 0.001f)
+        assertEquals(0f, AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(1900f, controlsVisibleSpec), 0.001f)
+
+        // 播控栏隐藏态（p0=[255, 153, 77, 0] @ [0, 0.3, 0.6, 1.0]）：y=1400 仍应保持较高可见度
+        val controlsHiddenSpec = AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec(
+            containerHeight = h,
+            topFadePx = topFade,
+            bottomFadePx = bottomFade,
+            topColors = intArrayOf(0x00000000, 0xFF000000.toInt()),
+            topPositions = floatArrayOf(0f, 1f),
+            bottomColors = intArrayOf(0xFF000000.toInt(), (153 shl 24), (77 shl 24), 0x00000000),
+            bottomPositions = floatArrayOf(0f, 0.3f, 0.6f, 1f),
+        )
+        val hiddenAt1400 = AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(1400f, controlsHiddenSpec)
+        assertTrue("Controls hidden at y=1400 should remain visible (>0.4), got $hiddenAt1400", hiddenAt1400 > 0.4f)
+        assertEquals(0f, AppleLyricsCjkHighlightEngine.evaluateVerticalEdgeFadeAtY(h, controlsHiddenSpec), 0.001f)
+    }
+
+    @Test
     fun `buildLinePlan preserves TTML punctuation tokens with isWhitespace=true and trailing-punct merged slots`() {
         // 还原 Apple Music 真实 TTML + kka.u0 视图结构：
         // TTML 中 “，” 带 isWhitespace=true 且 endMs==beginMs；kka.u0 将 “，” 并入前一个槽位 “着，”。
@@ -346,14 +395,146 @@ class AppleLyricsCjkHighlightEngineTest {
             segmenter = { _, _, _ -> listOf(0..2) },
         )!!
 
-        // 切句中段（9776ms）：前两字正在平滑缩回，尾字“得”已顺滑起势放大
+        // 切句中段（9776ms）：前两字沿 Apple xq4.j 曲线已大幅收拢（不再滞留在半峰），尾字“得”完成顺滑起势
         val midSwitch = AppleLyricsCjkHighlightEngine.evaluateLineFrame(plan, 9_776.0)
         assertTrue(midSwitch.anyActiveTransformOrGlow)
         assertTrue("尾字“得”应在切句中段完成顺滑起势: ${midSwitch.slots[2]?.scale}", (midSwitch.slots[2]?.scale ?: 1f) > 1.05f)
-        assertTrue("首字“舍”应在切句中段已缩回约一半: ${midSwitch.slots[0]?.scale}", (midSwitch.slots[0]?.scale ?: 1f) in 1.02f..1.07f)
+        assertTrue(
+            "首字“舍”应在切句中段随 kka.g0(xq4.j) 平滑收拢至接近静止: ${midSwitch.slots[0]?.scale}",
+            (midSwitch.slots[0]?.scale ?: 1f) in 1.003f..1.03f,
+        )
 
         // 切句完成瞬间（10000ms）：整词已随切句同步缩回默认，零切句后滞后缩回
         val atSwitchEnd = AppleLyricsCjkHighlightEngine.evaluateLineFrame(plan, 10_000.0)
         assertFalse(atSwitchEnd.anyActiveTransformOrGlow)
+    }
+
+    @Test
+    fun `resolveWordFadeWindowSpec aligns end-of-line fade to immediate 360ms switch window and smooth ease curve`() {
+        // 1) 中等间隙连句（《喜欢你》Line 29->30 gap=407ms, offset≈582ms, t_switch≈195149ms, window=[195149..195509]）：
+        //    取消 50ms 死等，从 t_switch 立即温和起收并在 360ms 内完成，且启用 syncedToLineSwitch
+        val l29End = 195_324f
+        val l30Begin = 195_731f
+        val swStart = AppleLyricsHighlightHooks.resolveAppleLineSwitchFadeStartMs(l29End, l30Begin)!!
+        val swEnd = AppleLyricsHighlightHooks.resolveAppleLineSwitchFadeEndMs(l29End, l30Begin)!!
+        assertEquals(360f, swEnd - swStart, 0.5f)
+        val spec29 = AppleLyricsCjkHighlightEngine.resolveWordFadeWindowSpec(
+            wordBeginMs = 193_800f,
+            wordEndMs = l29End,
+            leaveMs = l30Begin,
+            lineSwitchStartMs = swStart,
+            lineSwitchEndMs = swEnd,
+            leaveLeadMs = AppleLyricsHighlightHooks.APPLE_SWITCH_END_LEAD_MS,
+        )
+        assertTrue(spec29.syncedToLineSwitch)
+        assertEquals(swStart, spec29.fadeStartMs, 0.5f)
+        assertEquals(swEnd, spec29.fadeEndMs, 0.5f)
+
+        // 2) gap=750ms（t_switch=10000, window=[10000..10360]）：旧逻辑因 targetEnd(10702)>=defaultEnd(10600)
+        //    跳过对齐导致拖到 10600ms，新逻辑准确对齐 [10000..10360]
+        val gap750Start = AppleLyricsHighlightHooks.resolveAppleLineSwitchFadeStartMs(10_000f, 10_750f)!!
+        val gap750End = AppleLyricsHighlightHooks.resolveAppleLineSwitchFadeEndMs(10_000f, 10_750f)!!
+        assertEquals(10_000f, gap750Start, 0.1f)
+        assertEquals(10_360f, gap750End, 0.1f)
+        val spec750 = AppleLyricsCjkHighlightEngine.resolveWordFadeWindowSpec(
+            wordBeginMs = 8_500f,
+            wordEndMs = 10_000f,
+            leaveMs = 10_750f,
+            lineSwitchStartMs = gap750Start,
+            lineSwitchEndMs = gap750End,
+            leaveLeadMs = AppleLyricsHighlightHooks.APPLE_SWITCH_END_LEAD_MS,
+        )
+        assertTrue(spec750.syncedToLineSwitch)
+        assertEquals(10_000f, spec750.fadeStartMs, 0.1f)
+        assertEquals(10_360f, spec750.fadeEndMs, 0.1f)
+
+        // 3) 句中词不受切句同步影响（syncedToLineSwitch = false，保持自然 600ms）
+        val midSpec = AppleLyricsCjkHighlightEngine.resolveWordFadeWindowSpec(
+            wordBeginMs = 2_000f,
+            wordEndMs = 3_500f,
+            leaveMs = 10_750f,
+            lineSwitchStartMs = gap750Start,
+            lineSwitchEndMs = gap750End,
+            leaveLeadMs = AppleLyricsHighlightHooks.APPLE_SWITCH_END_LEAD_MS,
+        )
+        assertFalse(midSpec.syncedToLineSwitch)
+        assertEquals(3_500f, midSpec.fadeStartMs, 0.1f)
+        assertEquals(4_100f, midSpec.fadeEndMs, 0.1f)
+
+        // 4) 无死区切句曲线（CjkLyricsHighlightPolicy.ease）：10% 已平滑起步（无平坦顿挫），50% 已收拢约 80%，终点归零
+        val at10 = AppleLyricsCjkHighlightEngine.evaluateWordEmphasis(
+            riseStartMs = 8_500f, fallStartMs = 10_000f, phaseDurationMs = 360f,
+            positionMs = 10_036.0, useSwitchCurve = true,
+        )
+        val at50 = AppleLyricsCjkHighlightEngine.evaluateWordEmphasis(
+            riseStartMs = 8_500f, fallStartMs = 10_000f, phaseDurationMs = 360f,
+            positionMs = 10_180.0, useSwitchCurve = true,
+        )
+        val at100 = AppleLyricsCjkHighlightEngine.evaluateWordEmphasis(
+            riseStartMs = 8_500f, fallStartMs = 10_000f, phaseDurationMs = 360f,
+            positionMs = 10_360.0, useSwitchCurve = true,
+        )
+        assertTrue("10% switch fall should ease immediately without dead stall (0.84..0.95), got $at10", at10 in 0.84f..0.95f)
+        assertEquals(0.198f, at50, 0.02f)
+        assertEquals(0f, at100, 0.0001f)
+    }
+
+    @Test
+    fun `evaluateLineFrame preserves inter-character pronunciation rest gap without flash-merge or stuck translation`() {
+        // 复现视频《喜欢你》场景：“像昨  天 你共 我”，因发音宽度差导致“昨”(80..160)与“天”(220..300)存在 60px 静止空隙，
+        // 后续行尾“我”同样触发高光（延长整行 plan.lastEndMs）。
+        val words = listOf(
+            AppleLyricsCjkHighlightEngine.TimedWord("像", 2_500f, 3_000f),
+            AppleLyricsCjkHighlightEngine.TimedWord("昨", 3_000f, 3_600f),
+            AppleLyricsCjkHighlightEngine.TimedWord("天", 3_600f, 5_000f),
+            AppleLyricsCjkHighlightEngine.TimedWord("你", 6_000f, 6_400f),
+            AppleLyricsCjkHighlightEngine.TimedWord("共", 6_400f, 6_800f),
+            AppleLyricsCjkHighlightEngine.TimedWord("我", 7_000f, 9_500f),
+        )
+        val restGap = 60f
+        val slots = listOf(
+            AppleLyricsCjkHighlightEngine.WordViewSlot(0, "像", 0f, 80f, 0f, 70f),
+            AppleLyricsCjkHighlightEngine.WordViewSlot(1, "昨", 80f, 160f, 0f, 70f),
+            AppleLyricsCjkHighlightEngine.WordViewSlot(2, "天", 160f + restGap, 240f + restGap, 0f, 70f),
+            AppleLyricsCjkHighlightEngine.WordViewSlot(3, "你", 360f, 440f, 0f, 70f),
+            AppleLyricsCjkHighlightEngine.WordViewSlot(4, "共", 440f, 520f, 0f, 70f),
+            AppleLyricsCjkHighlightEngine.WordViewSlot(5, "我", 560f, 640f, 0f, 70f),
+        )
+        val plan = AppleLyricsCjkHighlightEngine.buildLinePlan(
+            timedWords = words,
+            slots = slots,
+            availableLeft = 0f,
+            availableRight = 900f,
+            segmenter = { text, _, _ ->
+                when (text) {
+                    "像昨天" -> listOf(0..0, 1..2)
+                    "你共我" -> listOf(0..0, 1..1, 2..2)
+                    else -> listOf(0 until text.length)
+                }
+            },
+        )!!
+
+        // 1) 刚进入“昨天”首帧（3000ms，scale==1.0）：两字不得瞬间向中间闪现合并（tx 必须为 0）。
+        val atStart = AppleLyricsCjkHighlightEngine.evaluateLineFrame(plan, 3_000.0)
+        assertEquals(0f, atStart.slots[1]?.translationX ?: 0f, 0.001f)
+        assertEquals(0f, atStart.slots[2]?.translationX ?: 0f, 0.001f)
+
+        // 2) “昨”“天”均放大中段（4400ms）：两字正常放大且原 60px 空隙精确保持、不吞并不重影。
+        val atPeak = AppleLyricsCjkHighlightEngine.evaluateLineFrame(plan, 4_400.0)
+        val zuo = atPeak.slots[1]!!
+        val tian = atPeak.slots[2]!!
+        assertTrue("昨 should scale up", zuo.scale > 1.05f)
+        assertTrue("天 should scale up", tian.scale > 1.05f)
+        val zuoRight = slots[1].centerX + zuo.translationX + slots[1].width * zuo.scale * 0.5f
+        val tianLeft = slots[2].centerX + tian.translationX - slots[2].width * tian.scale * 0.5f
+        assertEquals("Rest gap between 昨 and 天 must be preserved", restGap, tianLeft - zuoRight, 0.1f)
+
+        // 3) “昨天”早已退光完成（8000ms，此时行尾“我”仍在高光窗口内）：
+        //    “昨”和“天”必须回到原位（tx==0 / null），绝不粘连到整行结束再突然分开。
+        val duringTailWord = AppleLyricsCjkHighlightEngine.evaluateLineFrame(plan, 8_000.0)
+        assertTrue(duringTailWord.anyActiveTransformOrGlow)
+        assertNotNull(duringTailWord.slots[5])
+        assertNull("昨 should exit active state once 昨天 finishes fading", duringTailWord.slots[1])
+        assertNull("天 should exit active state once 昨天 finishes fading", duringTailWord.slots[2])
     }
 }

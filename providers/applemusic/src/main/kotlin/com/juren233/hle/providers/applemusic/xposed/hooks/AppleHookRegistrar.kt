@@ -24,6 +24,7 @@ import com.juren233.hle.providers.applemusic.xposed.internal.ScopedCallbackHook
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AppleHookRegistrar(
     private val host: OfficialProviderHost,
@@ -43,6 +44,7 @@ internal class AppleHookRegistrar(
 
     fun <T> withModule(moduleId: String, block: () -> T): T {
         val previous = activeModuleId.get()
+        if (previous == moduleId) return block()
         activeModuleId.set(moduleId)
         return try {
             block()
@@ -86,6 +88,12 @@ internal class AppleHookRegistrar(
         executable: Executable,
         override: (OfficialProviderCall, Any?) -> Any?,
     ) = installHooker(executable, ResultOverrideHook(override))
+
+    fun installInterceptor(
+        executable: Executable,
+        interceptor: OfficialProviderInterceptor,
+        gated: Boolean = true,
+    ) = installHooker(executable, interceptor, gated = gated)
 
     fun installArgumentRewriteHook(
         executable: Executable,
@@ -202,51 +210,67 @@ private class TracedCall(
 internal class AppleHookCallbackTracer(
     private val withModule: (String, () -> Any?) -> Any?,
     private val onFirstCallback: (String, Executable) -> Unit,
-    private val onValidation: (Executable, Boolean, String?) -> Unit =
-        AppleMusicDexKitWatchdog::validation,
+    private val onValidation: ((Executable, Boolean, String?) -> Unit)? = null,
 ) {
-    private val firstCallbackTargets = ConcurrentHashMap.newKeySet<Pair<String, Executable>>()
+    private val firstCallbackFlags = ConcurrentHashMap<Pair<String, Executable>, AtomicBoolean>()
 
     fun wrap(
         moduleId: String,
         executable: Executable,
         delegate: OfficialProviderInterceptor,
-    ): OfficialProviderInterceptor = object : OfficialProviderInterceptor {
-        override fun intercept(call: OfficialProviderCall): Any? = withModule(moduleId) {
-            AppleMusicDexKitWatchdog.callback(executable)
-            if (firstCallbackTargets.add(moduleId to executable)) {
-                onFirstCallback(moduleId, executable)
-            }
-            val costToken = AppleMainThreadCost.enterHook()
-            val startNs = if (costToken != null) System.nanoTime() else 0L
-            val tracedChain = TracedCall(call, costToken)
-            runCatching { delegate.intercept(tracedChain) }
-                .also {
+    ): OfficialProviderInterceptor {
+        // 安装期预计算所有热路径键、首次标志位与 Watchdog 句柄，消除高频 Hook 回调中的反射与分配。
+        val firstCallbackSeen = firstCallbackFlags.computeIfAbsent(moduleId to executable) {
+            AtomicBoolean(false)
+        }
+        val costKey = "hook:$moduleId#${executable.declaringClass.simpleName}.${executable.name}"
+        val successDetail = "module=$moduleId callback_completed"
+        val watchdogBinding = AppleMusicDexKitWatchdog.bind(executable)
+        val customValidation = onValidation
+
+        return object : OfficialProviderInterceptor {
+            override fun intercept(call: OfficialProviderCall): Any? = withModule(moduleId) {
+                watchdogBinding.onCallback()
+                if (!firstCallbackSeen.get() && firstCallbackSeen.compareAndSet(false, true)) {
+                    onFirstCallback(moduleId, executable)
+                }
+                val costToken = AppleMainThreadCost.enterHook()
+                val startNs = if (costToken != null) System.nanoTime() else 0L
+                val tracedChain = TracedCall(call, costToken)
+                val result = try {
+                    delegate.intercept(tracedChain)
+                } catch (error: Throwable) {
                     if (costToken != null) {
                         AppleMainThreadCost.exitHook(
                             costToken,
-                            "$moduleId#${executable.declaringClass.simpleName}.${executable.name}",
+                            costKey,
                             System.nanoTime() - startNs,
                         )
                     }
+                    if (error !== tracedChain.originalFailure) {
+                        val failureDetail = "module=$moduleId ${error::class.java.simpleName}: ${error.message}"
+                        if (customValidation != null) {
+                            customValidation(executable, false, failureDetail)
+                        } else {
+                            watchdogBinding.onValidationFailure(failureDetail)
+                        }
+                    }
+                    throw error
                 }
-                .onSuccess {
-                    onValidation(
-                        executable,
-                        true,
-                        "module=$moduleId callback_completed",
+                if (costToken != null) {
+                    AppleMainThreadCost.exitHook(
+                        costToken,
+                        costKey,
+                        System.nanoTime() - startNs,
                     )
                 }
-                .onFailure { error ->
-                    if (error !== tracedChain.originalFailure) {
-                        onValidation(
-                            executable,
-                            false,
-                            "module=$moduleId ${error::class.java.simpleName}: ${error.message}",
-                        )
-                    }
+                if (customValidation != null) {
+                    customValidation(executable, true, successDetail)
+                } else {
+                    watchdogBinding.onValidationSuccess(successDetail)
                 }
-                .getOrThrow()
+                result
+            }
         }
     }
 }

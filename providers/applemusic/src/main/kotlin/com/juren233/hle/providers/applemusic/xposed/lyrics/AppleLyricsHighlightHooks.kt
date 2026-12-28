@@ -11,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.SystemClock
 import android.view.Choreographer
@@ -24,13 +25,16 @@ import com.juren233.hle.providers.applemusic.xposed.AppleMusicHookPoint
 import com.juren233.hle.providers.applemusic.xposed.AppleMusicOptimizationGate
 import com.juren233.hle.providers.applemusic.xposed.AppleMusicProviderRuntime
 import com.juren233.hle.providers.applemusic.xposed.AppleMusicRuntimeMember
+import com.juren233.hle.providers.applemusic.xposed.AppleNativeLyricTextCache
 import com.juren233.hle.providers.applemusic.xposed.AppleProviderEnvironment
 import com.juren233.hle.providers.applemusic.xposed.AppleReflection
+import com.juren233.hle.providers.applemusic.xposed.NativeLyricsWordReflectionCache
 import com.juren233.hle.providers.applemusic.xposed.ProviderLogger
 import com.juren233.hle.providers.applemusic.xposed.appleLyricsActiveAdapterPositions
 import com.juren233.hle.providers.applemusic.xposed.appleLyricsChildAdapterPosition
 import com.juren233.hle.providers.applemusic.xposed.appleLyricsRecyclerScrollState
 import com.juren233.hle.providers.applemusic.xposed.appleRecyclerAdapter
+import com.juren233.hle.providers.applemusic.xposed.fillAppleLyricsActiveAdapterPositions
 import com.juren233.hle.providers.applemusic.xposed.hooks.ApplePlaybackHooks
 import com.juren233.hle.providers.applemusic.xposed.internal.WeakIdentityMap
 import com.juren233.hle.providers.applemusic.xposed.isAppleLyricsRecyclerView
@@ -74,6 +78,7 @@ internal class AppleLyricsHighlightHooks(
     private val blurHooks: () -> AppleLyricsBlurHooks,
     private val currentFragment: () -> Any?,
     private val currentSongId: () -> String?,
+    private val onCjkHighlightToggled: () -> Unit = {},
 ) {
     private val coroutineScope by lazy { CoroutineScope(Dispatchers.IO + SupervisorJob()) }
     private val hdrWindowController = AppleLyricsHdrWindowController()
@@ -85,6 +90,11 @@ internal class AppleLyricsHighlightHooks(
         smoothPlaybackPositionMs = ::resolveSmoothPlaybackPositionMs,
         activeAdapterPositions = { adapter -> blurHooks().appleLyricsActiveAdapterPositions(adapter) },
         cachedLinePlan = { flexbox -> linePlanCache[flexbox]?.plan },
+    )
+    private val pronunciationAlignHooks = AppleLyricsPronunciationAlignHooks(
+        runtime = runtime,
+        isEnabled = ::isCompleteCjkHighlightEnabled,
+        ensureSegmenterWarmedUpAsync = ::ensureSegmenterWarmedUp,
     )
     private val segmenterWarmUpScheduled = AtomicBoolean(false)
 
@@ -107,6 +117,9 @@ internal class AppleLyricsHighlightHooks(
     private var lastBottomSheetSlideOffset: Float = 1f
     private var lastOverlayHadDraws: Boolean = false
     private var lastOverlaySignature: Long = 0L
+    private var lastLayoutFadeSignature: Long = 0L
+    private var overlayInvalidatedThisFrame: Boolean = false
+    private var frameFadeSpecCached: Boolean = false
     private var lastFullVisibilityCheckElapsedMs: Long = 0L
     private var lastFullVisibilityResult: Boolean = false
     private var lastOverlaySyncElapsedMs: Long = 0L
@@ -128,7 +141,14 @@ internal class AppleLyricsHighlightHooks(
     private val tmpBoundsRect = Rect()
     private val tmpContainerLoc = IntArray(2)
     private val tmpOverlayLoc = IntArray(2)
+    private val tmpOccluderLoc = IntArray(2)
     private val tmpRestPos = FloatArray(2)
+    private val containerFadeSpecScratch = AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec()
+    private val occluderRectsScratch = ArrayList<RectF>(4)
+    private val occluderRectPool = Array(4) { RectF() }
+    private var occluderParentRef: WeakReference<ViewGroup>? = null
+    private var cachedTranslationsButtonRef: WeakReference<View>? = null
+    private var cachedVocalCtrlRef: WeakReference<View>? = null
 
     /** CJK 行高光规划缓存：按前景 `karaoke_line_flexbox` 实例缓存，布局或文本变化时自动失效。 */
     private data class CachedLinePlan(
@@ -144,15 +164,10 @@ internal class AppleLyricsHighlightHooks(
         val firstChildRef: WeakReference<View>?,
         val lastChildRef: WeakReference<View>?,
         val hasNestedGroup: Boolean,
+        val nestedStructureSig: Int,
         val allWords: List<TextView>,
         var visibleSignature: Int,
         var visibleWords: List<TextView>,
-    )
-
-    private class CachedFadeSizes(
-        val width: Int,
-        val height: Int,
-        val fadeSizes: Rect?,
     )
 
     private class CachedVectorGetMethod(
@@ -165,6 +180,7 @@ internal class AppleLyricsHighlightHooks(
         val wordViews: List<TextView>,
         val cjkStates: Map<View, AppleLyricsCjkHighlightEngine.SlotFrameState>?,
         val hdrAlphaMultiplier: Float = 1f,
+        var masks: List<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot> = emptyList(),
     )
 
     private class SettlingViewEntry(
@@ -178,8 +194,10 @@ internal class AppleLyricsHighlightHooks(
         val songId: String?,
         val adapterPos: Int,
         val startElapsedMs: Long,
+        val startDelayMs: Long,
         val scaleDurationMs: Long,
         val glowDurationMs: Long,
+        val useSwitchCurve: Boolean,
         val entries: List<SettlingViewEntry>,
     )
 
@@ -190,6 +208,7 @@ internal class AppleLyricsHighlightHooks(
             val words: List<AppleLyricsCjkHighlightEngine.TimedWord>,
             val leaveMs: Float?,
             val lineSwitchStartMs: Float? = null,
+            val lineSwitchEndMs: Float? = null,
         ) : NativeWordResolution()
     }
 
@@ -218,7 +237,6 @@ internal class AppleLyricsHighlightHooks(
     private val linePlanCache = WeakIdentityMap<ViewGroup, CachedLinePlan>()
     private val flexboxByRowCache = WeakIdentityMap<View, WeakReference<ViewGroup>>()
     private val wordViewsByFlexboxCache = WeakIdentityMap<ViewGroup, CachedWordViews>()
-    private val fadeSizesCache = WeakIdentityMap<ViewGroup, CachedFadeSizes>()
     private val vectorGetMethodCache = ConcurrentHashMap<Class<*>, CachedVectorGetMethod>()
     private val missingVectorGetClasses = Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
     private val lineAtMethodCache = ConcurrentHashMap<Class<*>, Method>()
@@ -226,6 +244,7 @@ internal class AppleLyricsHighlightHooks(
     private val activeCjkStatesByFlexbox =
         WeakIdentityMap<ViewGroup, IdentityHashMap<View, AppleLyricsCjkHighlightEngine.SlotFrameState>>()
     private val settlingRowsByFlexbox = WeakIdentityMap<ViewGroup, SettlingRowState>()
+    private val outgoingSwitchPosByFlexbox = WeakIdentityMap<ViewGroup, Double>()
     private val managedCjkViews =
         Collections.newSetFromMap(WeakHashMap<TextView, Boolean>())
     private var lastObservedSongId: String? = null
@@ -236,12 +255,21 @@ internal class AppleLyricsHighlightHooks(
     private val touchedViewsScratch = Collections.newSetFromMap(IdentityHashMap<TextView, Boolean>())
     private val toResetScratch = ArrayList<TextView>(16)
     private val visibleAdapterPositionsScratch = HashSet<Int>(16)
+    private val activePositionsScratch = HashSet<Int>(8)
     private val glowingRowsScratch = ArrayList<GlowingRowSnapshot>(8)
-    private val masksScratch = ArrayList<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot>(4)
+    private val rowMasksPool = ArrayList<ArrayList<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot>>(8)
+    private val maskSnapshotPool = ArrayList<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot>(16)
+    private var rowMasksPoolCursor: Int = 0
+    private var maskSnapshotPoolCursor: Int = 0
+    private val tmpSigFlexPos = FloatArray(2)
 
-    /** 反射缓存：`FullWidthAlphaGradientFlexboxLayout` 遮罩访问与 `AlphaGradientFrameLayout.getFadeSizes`。 */
+    /** 反射缓存：`FullWidthAlphaGradientFlexboxLayout` 遮罩访问与 `AlphaGradientFrameLayout` 渐隐读取。 */
     private var fadeSizesMethod: Method? = null
-    private var fadeSizesMethodResolved: Boolean = false
+    private var topFadeColorsMethod: Method? = null
+    private var topFadePositionsMethod: Method? = null
+    private var bottomFadeColorsMethod: Method? = null
+    private var bottomFadePositionsMethod: Method? = null
+    private var fadeMethodsResolved: Boolean = false
     private var getAllMasksMethod: Method? = null
     private var getAllMasksResolved: Boolean = false
     private var maskRectField: Field? = null
@@ -257,6 +285,8 @@ internal class AppleLyricsHighlightHooks(
     private var cachedKaraokeLineFlexboxId: Int = UNRESOLVED_RES_ID
     private var cachedSongLyricsWordId: Int = UNRESOLVED_RES_ID
     private var cachedRecyclerGradientsId: Int = UNRESOLVED_RES_ID
+    private var cachedTranslationsButtonId: Int = UNRESOLVED_RES_ID
+    private var cachedVocalCtrlId: Int = UNRESOLVED_RES_ID
 
     /** 播放时钟平滑插值锚点，避免 ExoPlayer 采样步进导致缩放/退光卡顿。 */
     private var clockAnchorPositionMs: Long = -1L
@@ -322,6 +352,7 @@ internal class AppleLyricsHighlightHooks(
 
     fun onPreferenceChanged() {
         runtime.mainHandler.post {
+            val previousCjkEnabled = cachedCjkPrefEnabled
             refreshPreferenceCache()
             invalidateFullVisibilityCheck()
             val cjkEnabled = isCompleteCjkHighlightEnabled()
@@ -341,6 +372,10 @@ internal class AppleLyricsHighlightHooks(
             }
             if (!cjkEnabled && !hdrEnabled) {
                 cancelFrameLoop()
+            }
+            if (previousCjkEnabled != null && previousCjkEnabled != cjkEnabled) {
+                linePlanCache.clear()
+                onCjkHighlightToggled()
             }
             val container = lyricsContainerRef?.get()
             if (container != null && isLyricsPageStrictlyVisible(container)) {
@@ -468,6 +503,10 @@ internal class AppleLyricsHighlightHooks(
         //    补齐 CJK 行末羽化、移除 RUSH_GRADIENT 猛冲并平滑接管提前切句时的 250ms 冲刺。
         cjkKaraokeFillHooks.installHooks(installed = installed, failed = failed)
 
+        // 4) Hook TTML 预拆错词与 kka.Z 同词发音分组合并（并入「补全 CJK 歌词高光」开关）：
+        //    以 CJK 分词统一发音歌词排版，避免与高光分词碰撞导致错位与断裂。
+        pronunciationAlignHooks.installHooks(installed = installed, failed = failed)
+
         ProviderLogger.info(
             "Apple Music 歌词高光与 HDR Hook 已安装: installed=$installed, failed=$failed",
         )
@@ -586,7 +625,6 @@ internal class AppleLyricsHighlightHooks(
         linePlanCache.clear()
         flexboxByRowCache.clear()
         wordViewsByFlexboxCache.clear()
-        fadeSizesCache.clear()
         detachContainerWatchers()
         lyricsContainerRef = null
         lyricsRecyclerRef = null
@@ -802,8 +840,37 @@ internal class AppleLyricsHighlightHooks(
             hdrWindowController.release()
         }
 
-        // 不在 dispatchDraw 内无条件调用 invalidateOverlay()；统一唤醒 Choreographer CALLBACK_ANIMATION，
-        // 在下一 VSync 同步完成 CJK 状态更新、发光行筛选与必要的 HDR 子窗口重绘（含暂停 seek 补 1 帧）。
+        // 若滚动或播控栏渐隐动画在本帧 dispatchDraw 改变了发光行位置或 AlphaGradientFrameLayout 淡出参数，
+        // 仅在本帧尚未安排 HDR 重绘时做极轻量容器/淡出指纹校验并即时刷新，绝不触碰 maskPools 也不重复采样遮罩。
+        if (hdrEnabled &&
+            !overlayInvalidatedThisFrame &&
+            hdrWindowController.isOverlayAttached &&
+            hdrWindowController.activeTargetRatio > CjkLyricsHighlightPolicy.HDR_HEADROOM_EPSILON &&
+            glowingRowsScratch.isNotEmpty()
+        ) {
+            val fadeSpec = readAlphaGradientFadeSpec(container)
+            val occluders = collectContainerOccluderRects(container)
+            val layoutFadeSig = computeContainerLayoutAndFadeSignature(
+                container = container,
+                rows = glowingRowsScratch,
+                fadeSpec = fadeSpec,
+                occluderRects = occluders,
+            )
+            if (layoutFadeSig != lastLayoutFadeSignature) {
+                lastLayoutFadeSignature = layoutFadeSig
+                frameFadeSpecCached = true
+                frameSnapshotValid = true
+                frameSnapshotPositionMs = if (lastFramePositionMs.isFinite()) {
+                    lastFramePositionMs
+                } else {
+                    resolveSmoothPlaybackPositionMs()
+                }
+                overlayInvalidatedThisFrame = true
+                hdrWindowController.invalidateOverlay()
+            }
+        }
+
+        // 统一唤醒 Choreographer CALLBACK_ANIMATION，同步完成 CJK 状态更新与下一帧发光行筛选。
         if (recycler.isAttachedToWindow && recycler.windowVisibility == View.VISIBLE) {
             scheduleNextFrame()
         }
@@ -827,6 +894,7 @@ internal class AppleLyricsHighlightHooks(
 
         if (!frameSnapshotValid) {
             // 仅在系统/窗口自身重绘（如尺寸变化、首次 attach）而未经过 onChoreographerFrame 时兜底扫描一次。
+            resetMaskPools()
             val recycler = lyricsRecyclerRef?.get() ?: run {
                 lastOverlayHadDraws = false
                 return
@@ -835,7 +903,8 @@ internal class AppleLyricsHighlightHooks(
                 lastOverlayHadDraws = false
                 return
             }
-            val activePositions = blurHooks().appleLyricsActiveAdapterPositions(adapter)
+            blurHooks().fillAppleLyricsActiveAdapterPositions(adapter, activePositionsScratch)
+            val activePositions = activePositionsScratch
             val blurSuspendedForScroll = blurHooks().appleLyricsRecyclerScrollState(recycler) !=
                 AppleLyricsBlurHooks.APPLE_LYRICS_SCROLL_STATE_IDLE ||
                 blurHooks().blurState.withExistingRuntimeState(recycler) { it.suspendedForScroll } == true
@@ -866,13 +935,26 @@ internal class AppleLyricsHighlightHooks(
 
         if (glowingRowsScratch.isEmpty()) {
             frameSnapshotValid = false
+            frameFadeSpecCached = false
+            overlayInvalidatedThisFrame = false
             lastOverlayHadDraws = false
             return
         }
 
-        val fadeSizes = readAlphaGradientFadeSizes(container)
+        val fadeSpec = if (frameFadeSpecCached) {
+            containerFadeSpecScratch.takeIf { it.containerHeight > 0f }
+        } else {
+            readAlphaGradientFadeSpec(container)
+        }
+        val occluders = if (frameFadeSpecCached) {
+            occluderRectsScratch
+        } else {
+            collectContainerOccluderRects(container)
+        }
         val positionMs = frameSnapshotPositionMs
-        container.getLocationOnScreen(tmpContainerLoc)
+        if (!frameFadeSpecCached) {
+            container.getLocationOnScreen(tmpContainerLoc)
+        }
         overlayView.getLocationOnScreen(tmpOverlayLoc)
         val canvasOffsetX = (tmpContainerLoc[0] - tmpOverlayLoc[0]).toFloat()
         val canvasOffsetY = (tmpContainerLoc[1] - tmpOverlayLoc[1]).toFloat()
@@ -881,7 +963,7 @@ internal class AppleLyricsHighlightHooks(
         for (i in glowingRowsScratch.indices) {
             val row = glowingRowsScratch[i]
             if (!row.flexbox.isAttachedToWindow) continue
-            val masks = readFlexboxMasks(row.flexbox)
+            val masks = row.masks.ifEmpty { readFlexboxMasksPooled(row.flexbox) }
             totalDraws += hdrRenderer.drawFlexboxHdrOverlays(
                 canvas = canvas,
                 container = container,
@@ -891,13 +973,16 @@ internal class AppleLyricsHighlightHooks(
                 cjkStatesByView = row.cjkStates,
                 positionMs = positionMs,
                 hdrRatio = hdrRatio,
-                fadeSizes = fadeSizes,
+                verticalFadeSpec = fadeSpec,
+                occluderRectsInContainer = occluders,
                 canvasOffsetX = canvasOffsetX,
                 canvasOffsetY = canvasOffsetY,
                 extraAlphaMultiplier = row.hdrAlphaMultiplier,
             )
         }
         frameSnapshotValid = false
+        frameFadeSpecCached = false
+        overlayInvalidatedThisFrame = false
         lastOverlayHadDraws = totalDraws > 0
         if (totalDraws > 0 && AppleProviderEnvironment.diagnosticsEnabled &&
             hdrOverlayHitLogged.compareAndSet(false, true)
@@ -966,7 +1051,10 @@ internal class AppleLyricsHighlightHooks(
 
     private fun onChoreographerFrame() {
         glowingRowsScratch.clear()
+        resetMaskPools()
         frameSnapshotValid = false
+        frameFadeSpecCached = false
+        overlayInvalidatedThisFrame = false
 
         val cjkEnabled = isCompleteCjkHighlightEnabled()
         val hdrEnabled = isLyricsHighlightHdrEnabled()
@@ -1008,14 +1096,20 @@ internal class AppleLyricsHighlightHooks(
             }
             return
         }
-        val activePositions = blurHooks().appleLyricsActiveAdapterPositions(adapter)
+        blurHooks().fillAppleLyricsActiveAdapterPositions(adapter, activePositionsScratch)
+        val activePositions: Set<Int> = activePositionsScratch
         if (activePositions != lastActiveAdapterPositions) {
+            val copiedActive = if (activePositions.isEmpty()) {
+                emptySet()
+            } else {
+                LinkedHashSet(activePositions)
+            }
             outgoingAdapterPositions = resolveOutgoingPositions(
                 previousActive = lastActiveAdapterPositions,
-                currentActive = activePositions,
+                currentActive = copiedActive,
                 previousOutgoing = outgoingAdapterPositions,
             )
-            lastActiveAdapterPositions = activePositions
+            lastActiveAdapterPositions = copiedActive
         }
         var blurSuspendedForScroll = scrollState != AppleLyricsBlurHooks.APPLE_LYRICS_SCROLL_STATE_IDLE
         val blurOutgoingPositions = blurHooks().blurState.withExistingRuntimeState(recycler) { state ->
@@ -1090,16 +1184,27 @@ internal class AppleLyricsHighlightHooks(
                 }
                 val wordViews = if (rowVisible) collectForegroundWordViews(cachedFlexbox) else emptyList()
                 val flexbox = cachedFlexbox
+                val observedSwitchPosMs = if (cjkEnabled && positionMs.isFinite() && positionMs >= 0.0) {
+                    outgoingSwitchPosByFlexbox[flexbox] ?: positionMs.also {
+                        outgoingSwitchPosByFlexbox[flexbox] = it
+                    }
+                } else {
+                    Double.NaN
+                }
                 if (cjkEnabled && wordViews.isNotEmpty()) {
-                    // Apple Music 会提前 480–750ms（suggestedLineOffset）把当前行移出 activePositions 并启动上移；
-                    // 只要当前播放时间仍在已缓存的 LineHighlightPlan 词尾自然退光窗口内，就顺滑跑完原计划，
-                    // 绝不在切句前/唱词未完时突然截断或塌缩回默认。
+                    // Apple Music 会提前 480–750ms（suggestedLineOffset）把当前行移出 activePositions 并启动
+                    // kka.g0（startDelay=50ms, duration=350ms, xq4.j）整行缩回：
+                    // - 若已缓存的 LineHighlightPlan 终点与实测切句同步（<= observedSwitchPosMs + 450ms），
+                    //   直接平滑跑完原计划（零跳变且保持 HDR 空间渐变连贯）；
+                    // - 若原计划明显晚于切句（如进间奏、曲末、双行重叠合唱或提前移出），无缝交接给
+                    //   kka.g0 同款 50ms+350ms xq4.j 切句回落，绝不拖到切句之后才缩回。
                     val continuedStates = continueOutgoingPlanIfActive(
                         flexbox = flexbox,
                         wordViews = wordViews,
                         songId = songId,
                         adapterPos = adapterPos,
                         positionMs = positionMs,
+                        observedSwitchPosMs = observedSwitchPosMs,
                         shadowRadiusPx = shadowRadiusPx,
                     )
                     if (continuedStates != null) {
@@ -1126,6 +1231,7 @@ internal class AppleLyricsHighlightHooks(
                         adapterPos = adapterPos,
                         nowElapsedMs = nowElapsed,
                         shadowRadiusPx = shadowRadiusPx,
+                        syncToLineSwitch = isKnownOutgoing,
                     )
                     if (stillSettling) {
                         anySettlingRow = true
@@ -1144,6 +1250,7 @@ internal class AppleLyricsHighlightHooks(
             }
 
             val flexbox = findKaraokeLineFlexbox(rowView) ?: continue
+            outgoingSwitchPosByFlexbox.remove(flexbox)
             val wordViews = if (rowVisible) collectForegroundWordViews(flexbox) else emptyList()
 
             if (wordViews.isEmpty()) {
@@ -1251,29 +1358,51 @@ internal class AppleLyricsHighlightHooks(
         // 避免长音峰值平台期无变化时仍以 120Hz 刷全屏 FP16 HDR 表面与宿主争抢 GPU/RenderThread。
         if (hdrActive) {
             if (glowingRowsScratch.isNotEmpty()) {
-                val sig = computeHdrOverlaySignature(container, glowingRowsScratch, positionMs, hdrRatio)
+                val fadeSpec = readAlphaGradientFadeSpec(container)
+                val occluders = collectContainerOccluderRects(container)
+                val layoutFadeSig = computeContainerLayoutAndFadeSignature(
+                    container = container,
+                    rows = glowingRowsScratch,
+                    fadeSpec = fadeSpec,
+                    occluderRects = occluders,
+                )
+                lastLayoutFadeSignature = layoutFadeSig
+                val sig = computeHdrOverlaySignature(
+                    rows = glowingRowsScratch,
+                    positionMs = positionMs,
+                    hdrRatio = hdrRatio,
+                    layoutFadeSig = layoutFadeSig,
+                )
                 if (!lastOverlayHadDraws || sig != lastOverlaySignature) {
                     lastOverlaySignature = sig
+                    frameFadeSpecCached = true
                     frameSnapshotValid = true
                     frameSnapshotPositionMs = positionMs
+                    overlayInvalidatedThisFrame = true
                     hdrWindowController.invalidateOverlay()
                 }
             } else if (lastOverlayHadDraws) {
                 lastOverlaySignature = 0L
+                lastLayoutFadeSignature = 0L
                 frameSnapshotValid = true
                 frameSnapshotPositionMs = positionMs
+                overlayInvalidatedThisFrame = true
                 hdrWindowController.invalidateOverlay()
             } else {
                 lastOverlaySignature = 0L
+                lastLayoutFadeSignature = 0L
             }
         } else if (hdrAttached && lastOverlayHadDraws) {
             lastOverlaySignature = 0L
+            lastLayoutFadeSignature = 0L
             frameSnapshotValid = true
             frameSnapshotPositionMs = positionMs
             glowingRowsScratch.clear()
+            overlayInvalidatedThisFrame = true
             hdrWindowController.invalidateOverlay()
         } else {
             lastOverlaySignature = 0L
+            lastLayoutFadeSignature = 0L
         }
 
         val positionRecentlyAdvanced = lastPositionProgressElapsedMs > 0L &&
@@ -1292,6 +1421,7 @@ internal class AppleLyricsHighlightHooks(
         songId: String?,
         adapterPos: Int,
         positionMs: Double,
+        observedSwitchPosMs: Double,
         shadowRadiusPx: Float,
     ): Map<View, AppleLyricsCjkHighlightEngine.SlotFrameState>? {
         if (settlingRowsByFlexbox[flexbox] != null) return null
@@ -1305,6 +1435,13 @@ internal class AppleLyricsHighlightHooks(
         }
         val plan = cached.plan ?: return null
         if (plan.slots.size != wordViews.size) return null
+        // 若该行已实际退出活跃且静态计划终点仍明显晚于 kka.g0 缩回完成时刻（如进间奏、曲末、重叠句），
+        // 交由 advanceOrStartSettlingRow(syncToLineSwitch=true) 与原生 50ms+350ms xq4.j 同帧收拢。
+        if (observedSwitchPosMs.isFinite() &&
+            plan.lastEndMs > observedSwitchPosMs + OUTGOING_PLAN_SYNC_TOLERANCE_MS
+        ) {
+            return null
+        }
         val eval = AppleLyricsCjkHighlightEngine.evaluateLineFrame(plan, positionMs)
         if (!eval.anyActiveTransformOrGlow) return null
         return applyLineEvaluationToWordViews(
@@ -1419,6 +1556,7 @@ internal class AppleLyricsHighlightHooks(
         adapterPos: Int,
         nowElapsedMs: Long,
         shadowRadiusPx: Float,
+        syncToLineSwitch: Boolean = false,
     ): Boolean {
         var settling = settlingRowsByFlexbox[flexbox]
         if (settling != null && (settling.songId != songId || settling.adapterPos != adapterPos)) {
@@ -1457,20 +1595,45 @@ internal class AppleLyricsHighlightHooks(
                 )
             }
             if (entries.isEmpty()) return false
-            settling = SettlingRowState(
-                songId = songId,
-                adapterPos = adapterPos,
-                startElapsedMs = nowElapsedMs,
-                scaleDurationMs = resolveOutgoingScaleSettleDurationMs(maxScaleDelta),
-                glowDurationMs = OUTGOING_GLOW_SETTLE_DURATION_MS,
-                entries = entries,
-            )
+            settling = if (syncToLineSwitch) {
+                // 二阶实测退场接管在 onChoreographerFrame 观测到行离开 activePositions 时触发，
+                // 此时距 kka.g0 启动已过 1–2 帧，不再额外叠 50ms 延迟以免在句末制造短暂停顿。
+                SettlingRowState(
+                    songId = songId,
+                    adapterPos = adapterPos,
+                    startElapsedMs = nowElapsedMs,
+                    startDelayMs = 0L,
+                    scaleDurationMs = APPLE_LINE_SCALE_DOWN_DURATION_MS.toLong(),
+                    glowDurationMs = APPLE_LINE_SCALE_DOWN_DURATION_MS.toLong(),
+                    useSwitchCurve = true,
+                    entries = entries,
+                )
+            } else {
+                SettlingRowState(
+                    songId = songId,
+                    adapterPos = adapterPos,
+                    startElapsedMs = nowElapsedMs,
+                    startDelayMs = 0L,
+                    scaleDurationMs = resolveOutgoingScaleSettleDurationMs(maxScaleDelta),
+                    glowDurationMs = OUTGOING_GLOW_SETTLE_DURATION_MS,
+                    useSwitchCurve = false,
+                    entries = entries,
+                )
+            }
             settlingRowsByFlexbox[flexbox] = settling
         }
 
         val elapsed = (nowElapsedMs - settling.startElapsedMs).coerceAtLeast(0L)
-        val scaleFactor = evaluateOutgoingSettleFactor(elapsed, settling.scaleDurationMs)
-        val glowFactor = evaluateOutgoingSettleFactor(elapsed, settling.glowDurationMs)
+        val scaleFactor = if (settling.useSwitchCurve) {
+            evaluateSwitchSettleFactor(elapsed, settling.startDelayMs, settling.scaleDurationMs)
+        } else {
+            evaluateOutgoingSettleFactor(elapsed, settling.scaleDurationMs)
+        }
+        val glowFactor = if (settling.useSwitchCurve) {
+            evaluateSwitchSettleFactor(elapsed, settling.startDelayMs, settling.glowDurationMs)
+        } else {
+            evaluateOutgoingSettleFactor(elapsed, settling.glowDurationMs)
+        }
         if (scaleFactor <= SETTLE_COMPLETE_EPSILON && glowFactor <= SETTLE_COMPLETE_EPSILON) {
             settlingRowsByFlexbox.remove(flexbox)
             for (i in settling.entries.indices) {
@@ -1557,8 +1720,12 @@ internal class AppleLyricsHighlightHooks(
         cjkKaraokeFillHooks.reset()
         activeCjkStatesByFlexbox.clear()
         settlingRowsByFlexbox.clear()
+        outgoingSwitchPosByFlexbox.clear()
         cachedSongLyricsIndex = null
         lastOverlaySignature = 0L
+        lastLayoutFadeSignature = 0L
+        overlayInvalidatedThisFrame = false
+        frameFadeSpecCached = false
         lastActiveAdapterPositions = emptySet()
         outgoingAdapterPositions = emptySet()
     }
@@ -1619,7 +1786,7 @@ internal class AppleLyricsHighlightHooks(
         val width = flexbox.width
         if (width <= 0) return null
         val songId = currentSongId()
-        var sig = wordViews.size * 31 + flexbox.paddingLeft * 17 + flexbox.paddingRight
+        var sig = wordViews.size * 31 + flexbox.childCount * 13 + flexbox.paddingLeft * 17 + flexbox.paddingRight
         for (v in wordViews) {
             sig = sig * 31 + v.left + v.top * 7 + (v.layout?.text?.length ?: 0)
         }
@@ -1696,6 +1863,7 @@ internal class AppleLyricsHighlightHooks(
             isRtl = isRtl,
             leaveMs = matched.leaveMs,
             lineSwitchStartMs = matched.lineSwitchStartMs,
+            lineSwitchEndMs = matched.lineSwitchEndMs,
             leaveLeadMs = APPLE_SWITCH_END_LEAD_MS,
         )
         linePlanCache[flexbox] = CachedLinePlan(songId, adapterPos, width, sig, plan)
@@ -1856,22 +2024,59 @@ internal class AppleLyricsHighlightHooks(
 
             val words = ArrayList<AppleLyricsCjkHighlightEngine.TimedWord>(size)
             val rawConcat = StringBuilder(size * 3)
+            var cachedPtrGet: Method? = null
+            var cachedText: Method? = null
+            var cachedBegin: Method? = null
+            var cachedEnd: Method? = null
             AppleLyricTextTransform.withRawReads {
                 for (wi in 0 until size) {
-                    val wp = runCatching {
+                    val wp = try {
                         val arg: Any = if (cachedGet.takesLongIndex) wi.toLong() else wi
                         cachedGet.method.invoke(wordVector, arg)
-                    }.getOrNull() ?: continue
-                    val wNative = runCatching { AppleReflection.call(wp, ptrGetMethod) }.getOrNull() ?: wp
-                    val wText = runCatching {
-                        AppleReflection.call(wNative, textMethod) as? String
-                    }.getOrNull().orEmpty()
-                    val wBegin = runCatching {
-                        (AppleReflection.call(wNative, beginMethod) as? Number)?.toFloat()
-                    }.getOrNull() ?: continue
-                    val wEnd = runCatching {
-                        (AppleReflection.call(wNative, endMethod) as? Number)?.toFloat()
-                    }.getOrNull() ?: continue
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    val wNative = try {
+                        val pm = cachedPtrGet
+                            ?: NativeLyricsWordReflectionCache.zeroArgMethod(wp.javaClass, ptrGetMethod)
+                                .also { cachedPtrGet = it }
+                        if (pm != null) pm.invoke(wp) else wp
+                    } catch (_: Throwable) {
+                        wp
+                    } ?: wp
+                    val wordClass = wNative.javaClass
+                    val cachedRaw = AppleNativeLyricTextCache.getRawOrMiss(
+                        wNative,
+                        AppleNativeLyricTextCache.SLOT_WORD_HTML,
+                    )
+                    val wText = if (cachedRaw !== AppleNativeLyricTextCache.MISS) {
+                        (cachedRaw as? String).orEmpty()
+                    } else {
+                        try {
+                            val tm = cachedText
+                                ?: NativeLyricsWordReflectionCache.zeroArgMethod(wordClass, textMethod)
+                                    .also { cachedText = it }
+                            tm?.invoke(wNative) as? String
+                        } catch (_: Throwable) {
+                            null
+                        }.orEmpty()
+                    }
+                    val wBegin = try {
+                        val bm = cachedBegin
+                            ?: NativeLyricsWordReflectionCache.zeroArgMethod(wordClass, beginMethod)
+                                .also { cachedBegin = it }
+                        (bm?.invoke(wNative) as? Number)?.toFloat()
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    val wEnd = try {
+                        val em = cachedEnd
+                            ?: NativeLyricsWordReflectionCache.zeroArgMethod(wordClass, endMethod)
+                                .also { cachedEnd = it }
+                        (em?.invoke(wNative) as? Number)?.toFloat()
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
                     val cleaned = AppleLyricsCjkHighlightEngine.cleanHtmlText(wText)
                     val nonWs = cleaned.filter { !it.isWhitespace() }
                     if (nonWs.isNotEmpty()) {
@@ -1913,10 +2118,28 @@ internal class AppleLyricsHighlightHooks(
             return parsed
         }
 
+        var distantExactFallback: NativeWordResolution.Matched? = null
+        var distantExactFallbackIdx = -1
         var coreFallback: NativeWordResolution.Matched? = null
         var coreFallbackIdx = -1
         var lengthFallback: NativeWordResolution.Matched? = null
         var lengthFallbackIdx = -1
+
+        fun isNearPlaybackPosition(parsed: CachedNativeLineData): Boolean {
+            if (!positionMs.isFinite() || positionMs < 0.0) return true
+            val end = parsed.endMs ?: parsed.beginMs
+            return positionMs >= parsed.beginMs - 8_000.0 && positionMs <= end + 8_000.0
+        }
+
+        fun buildMatchedForLine(lineIdx: Int, parsed: CachedNativeLineData): NativeWordResolution.Matched {
+            val nextLineBeginMs = readLineBegin(lineIdx + 1)
+            return NativeWordResolution.Matched(
+                words = parsed.words,
+                leaveMs = resolveAppleLyricsLeaveMs(parsed.endMs, nextLineBeginMs),
+                lineSwitchStartMs = resolveAppleLineSwitchFadeStartMs(parsed.endMs, nextLineBeginMs),
+                lineSwitchEndMs = resolveAppleLineSwitchFadeEndMs(parsed.endMs, nextLineBeginMs),
+            )
+        }
 
         fun tryMatchLine(lineIdx: Int): NativeWordResolution.Matched? {
             val parsed = getOrParseLine(lineIdx) ?: return null
@@ -1925,23 +2148,23 @@ internal class AppleLyricsHighlightHooks(
                     parsed.simplifiedNormalizedText == targetNormalized
                 )
             if (exactNormalized) {
-                val nextLineBeginMs = readLineBegin(lineIdx + 1)
-                index.lastMatchedLineIdx = lineIdx
-                return NativeWordResolution.Matched(
-                    words = parsed.words,
-                    leaveMs = resolveAppleLyricsLeaveMs(parsed.endMs, nextLineBeginMs),
-                    lineSwitchStartMs = resolveAppleLineSwitchFadeStartMs(parsed.endMs, nextLineBeginMs),
-                )
+                val matched = buildMatchedForLine(lineIdx, parsed)
+                if (isNearPlaybackPosition(parsed)) {
+                    index.lastMatchedLineIdx = lineIdx
+                    return matched
+                }
+                if (distantExactFallback == null) {
+                    distantExactFallback = matched
+                    distantExactFallbackIdx = lineIdx
+                }
+                return null
             }
             if (targetCore.isNotEmpty()) {
                 if (parsed.coreText == targetCore || parsed.simplifiedCoreText == targetCore) {
-                    val nextLineBeginMs = readLineBegin(lineIdx + 1)
-                    val matched = NativeWordResolution.Matched(
-                        words = parsed.words,
-                        leaveMs = resolveAppleLyricsLeaveMs(parsed.endMs, nextLineBeginMs),
-                        lineSwitchStartMs = resolveAppleLineSwitchFadeStartMs(parsed.endMs, nextLineBeginMs),
-                    )
-                    if (lineIdx in (adapterPos - 2)..(adapterPos + 2) || lineIdx == index.lastMatchedLineIdx + 1) {
+                    val matched = buildMatchedForLine(lineIdx, parsed)
+                    if (isNearPlaybackPosition(parsed) &&
+                        (lineIdx in (adapterPos - 2)..(adapterPos + 2) || lineIdx == index.lastMatchedLineIdx + 1)
+                    ) {
                         index.lastMatchedLineIdx = lineIdx
                         return matched
                     }
@@ -1951,14 +2174,10 @@ internal class AppleLyricsHighlightHooks(
                     }
                 } else if (lengthFallback == null &&
                     parsed.coreText.length == targetCore.length &&
-                    lineIdx in (adapterPos - 1)..(adapterPos + 1)
+                    lineIdx in (adapterPos - 1)..(adapterPos + 1) &&
+                    isNearPlaybackPosition(parsed)
                 ) {
-                    val nextLineBeginMs = readLineBegin(lineIdx + 1)
-                    lengthFallback = NativeWordResolution.Matched(
-                        words = parsed.words,
-                        leaveMs = resolveAppleLyricsLeaveMs(parsed.endMs, nextLineBeginMs),
-                        lineSwitchStartMs = resolveAppleLineSwitchFadeStartMs(parsed.endMs, nextLineBeginMs),
-                    )
+                    lengthFallback = buildMatchedForLine(lineIdx, parsed)
                     lengthFallbackIdx = lineIdx
                 }
             }
@@ -1996,6 +2215,10 @@ internal class AppleLyricsHighlightHooks(
                 }
             }
         }
+        if (distantExactFallback != null) {
+            index.lastMatchedLineIdx = distantExactFallbackIdx
+            return distantExactFallback!!
+        }
         if (coreFallback != null) {
             index.lastMatchedLineIdx = coreFallbackIdx
             return coreFallback!!
@@ -2008,34 +2231,50 @@ internal class AppleLyricsHighlightHooks(
     }
 
     /**
-     * 为当前帧待叠绘的 HDR 发光行计算轻量 64-bit 视觉指纹：
-     * - 覆盖容器屏幕位置、每行到容器的位移/缩放/透明度、模糊衰减、原生水平扫字遮罩数组、
-     *   每个发光词的几何/缩放/阴影，以及处于入光/退光过渡期的 CJK 时间桶；
-     * - 当长音词处于静止峰值平台期且原生扫字已完全覆盖时，指纹保持不变，直接跳过
-     *   `invalidateOverlay()`，避免 120Hz 空刷全屏 FP16 HDR 表面。
+     * 轻量计算容器几何、上下渐隐、浮动控件遮挡与发光行在容器内位移的 64-bit 指纹；
+     * 供 `onChoreographerFrame` 与 `onAlphaGradientDispatchDrawAfter` 复用，不碰 `maskPools`。
      */
-    private fun computeHdrOverlaySignature(
+    private fun computeContainerLayoutAndFadeSignature(
         container: ViewGroup,
         rows: List<GlowingRowSnapshot>,
-        positionMs: Double,
-        hdrRatio: Float,
+        fadeSpec: AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec?,
+        occluderRects: List<RectF>,
     ): Long {
         var h = 1125899906842597L
         fun mix(v: Long) {
             h = h * 31L + v
         }
-        mix(hdrRatio.toRawBits().toLong())
         mix(rows.size.toLong())
         container.getLocationOnScreen(tmpContainerLoc)
         mix(tmpContainerLoc[0].toLong())
         mix(tmpContainerLoc[1].toLong())
         mix(container.width.toLong())
         mix(container.height.toLong())
+        if (fadeSpec != null) {
+            mix(fadeSpec.paddingTop.toInt().toLong())
+            mix(fadeSpec.paddingBottom.toInt().toLong())
+            mix(fadeSpec.topFadePx.toLong())
+            mix(fadeSpec.bottomFadePx.toLong())
+            fadeSpec.topColors?.let { arr -> for (i in arr.indices) mix(arr[i].toLong()) }
+            fadeSpec.topPositions?.let { arr -> for (i in arr.indices) mix((arr[i] * 1000f).toLong()) }
+            fadeSpec.bottomColors?.let { arr -> for (i in arr.indices) mix(arr[i].toLong()) }
+            fadeSpec.bottomPositions?.let { arr -> for (i in arr.indices) mix((arr[i] * 1000f).toLong()) }
+        }
+        mix(occluderRects.size.toLong())
+        for (oi in occluderRects.indices) {
+            val r = occluderRects[oi]
+            mix(r.left.toInt().toLong())
+            mix(r.top.toInt().toLong())
+            mix(r.right.toInt().toLong())
+            mix(r.bottom.toInt().toLong())
+        }
         for (ri in rows.indices) {
             val row = rows[ri]
-            mix(System.identityHashCode(row.flexbox).toLong())
+            val flexbox = row.flexbox
+            if (!flexbox.isAttachedToWindow) continue
+            mix(System.identityHashCode(flexbox).toLong())
             mix((row.hdrAlphaMultiplier * 255f).toLong())
-            var cur: View = row.flexbox
+            var cur: View = flexbox
             var depth = 0
             while (cur !== container && depth < 12) {
                 mix(cur.left.toLong())
@@ -2048,23 +2287,35 @@ internal class AppleLyricsHighlightHooks(
                 cur = cur.parent as? View ?: break
                 depth++
             }
-            val masks = readFlexboxMasks(row.flexbox)
-            mix(masks.size.toLong())
-            for (mi in masks.indices) {
-                val m = masks[mi]
-                mix(m.rect.top.toLong())
-                mix(m.rect.bottom.toLong())
-                val colors = m.colors
-                if (colors != null) {
-                    mix(colors.size.toLong())
-                    for (ci in colors.indices) mix(colors[ci].toLong())
-                }
-                val positions = m.positions
-                if (positions != null) {
-                    mix(positions.size.toLong())
-                    for (pi in positions.indices) mix((positions[pi] * 1000f).toLong())
-                }
-            }
+        }
+        return if (h == 0L) 1L else h
+    }
+
+    /**
+     * 为当前帧待叠绘的 HDR 发光行计算轻量 64-bit 视觉指纹：
+     * - 复用 [layoutFadeSig]（容器几何/淡出/遮挡/行位移）并叠加原生水平扫字遮罩、
+     *   每个发光词的几何/缩放/阴影，以及处于入光/退光过渡期的 CJK 时间桶；
+     * - 当长音词处于静止峰值平台期且原生扫字已完全覆盖时，指纹保持不变，直接跳过
+     *   `invalidateOverlay()`，避免 120Hz 空刷全屏 FP16 HDR 表面。
+     */
+    private fun computeHdrOverlaySignature(
+        rows: List<GlowingRowSnapshot>,
+        positionMs: Double,
+        hdrRatio: Float,
+        layoutFadeSig: Long,
+    ): Long {
+        var h = layoutFadeSig
+        fun mix(v: Long) {
+            h = h * 31L + v
+        }
+        mix(hdrRatio.toRawBits().toLong())
+        for (ri in rows.indices) {
+            val row = rows[ri]
+            val flexbox = row.flexbox
+            if (!flexbox.isAttachedToWindow) continue
+            val flexboxW = flexbox.width.toFloat()
+            val masks = readFlexboxMasksPooled(flexbox)
+            row.masks = masks
             val cjkStates = row.cjkStates
             val words = row.wordViews
             for (wi in words.indices) {
@@ -2089,6 +2340,72 @@ internal class AppleLyricsHighlightHooks(
                 } else {
                     mix(w.shadowColor.toLong())
                     mix((w.shadowRadius * 10f).toLong())
+                }
+                // 仅按发光词自身所覆盖的遮罩亮度计入指纹：
+                // - 羽化前沿正在扫过该发光词时（或无法定位布局时），混入对应遮罩数组以维持 120Hz 顺滑渐变；
+                // - 扫过该词后、羽化前沿行进在同行其他普通词上时，跳过无关遮罩位置，避免空刷 10.4MB HDR 表面。
+                if (masks.isNotEmpty() && flexboxW > 0.5f) {
+                    val layout = w.layout
+                    if (layout != null &&
+                        layout.lineCount > 0 &&
+                        hdrRenderer.computePositionInAncestor(w, flexbox, tmpSigFlexPos)
+                    ) {
+                        val mask = hdrRenderer.findMaskForY(masks, tmpSigFlexPos[1] + w.height * 0.5f)
+                        if (mask != null) {
+                            val textOriginX = w.compoundPaddingLeft + layout.getLineLeft(0)
+                            val textAdvanceW = (layout.getLineRight(0) - layout.getLineLeft(0))
+                                .coerceAtLeast(
+                                    w.width.toFloat() - w.compoundPaddingLeft - w.compoundPaddingRight,
+                                )
+                                .coerceAtLeast(1f)
+                            val pivotX = w.pivotX
+                            val scaleX = w.scaleX.coerceAtLeast(0.01f)
+                            val leftInFlex = tmpSigFlexPos[0] + pivotX + (textOriginX - pivotX) * scaleX
+                            val spanInFlex = textAdvanceW * scaleX
+                            val colors = mask.colors
+                            val positions = mask.positions
+                            val b0 = AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
+                                leftInFlex, flexboxW, colors, positions,
+                            )
+                            val b25 = AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
+                                leftInFlex + spanInFlex * 0.25f, flexboxW, colors, positions,
+                            )
+                            val bMid = AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
+                                leftInFlex + spanInFlex * 0.5f, flexboxW, colors, positions,
+                            )
+                            val b75 = AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
+                                leftInFlex + spanInFlex * 0.75f, flexboxW, colors, positions,
+                            )
+                            val b1 = AppleLyricsCjkHighlightEngine.sampleMaskBrightnessAtX(
+                                leftInFlex + spanInFlex, flexboxW, colors, positions,
+                            )
+                            mix((b0 * 255f).toLong())
+                            mix((b25 * 255f).toLong())
+                            mix((bMid * 255f).toLong())
+                            mix((b75 * 255f).toLong())
+                            mix((b1 * 255f).toLong())
+                            if (isMaskFeatherIntersectingWord(b0, b25, bMid, b75, b1)) {
+                                if (colors != null) {
+                                    for (ci in colors.indices) mix(colors[ci].toLong())
+                                }
+                                if (positions != null) {
+                                    for (pi in positions.indices) mix((positions[pi] * 1000f).toLong())
+                                }
+                            }
+                        }
+                    } else {
+                        for (mi in masks.indices) {
+                            val m = masks[mi]
+                            val colors = m.colors
+                            if (colors != null) {
+                                for (ci in colors.indices) mix(colors[ci].toLong())
+                            }
+                            val positions = m.positions
+                            if (positions != null) {
+                                for (pi in positions.indices) mix((positions[pi] * 1000f).toLong())
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2208,17 +2525,34 @@ internal class AppleLyricsHighlightHooks(
         return null
     }
 
+    private fun computeNestedStructureSig(flexbox: ViewGroup): Int {
+        var sig = flexbox.childCount * 31
+        for (i in 0 until flexbox.childCount) {
+            val child = flexbox.getChildAt(i) ?: continue
+            sig = sig * 31 + System.identityHashCode(child)
+            if (child is ViewGroup) {
+                val gc = child.childCount
+                sig = sig * 31 + gc
+                if (gc > 0) {
+                    val firstSub = child.getChildAt(0)
+                    sig = sig * 31 + if (firstSub is ViewGroup) firstSub.childCount else System.identityHashCode(firstSub)
+                }
+            }
+        }
+        return sig
+    }
+
     private fun collectForegroundWordViews(flexbox: ViewGroup): List<TextView> {
         val count = flexbox.childCount
         val firstChild = if (count > 0) flexbox.getChildAt(0) else null
         val lastChild = if (count > 0) flexbox.getChildAt(count - 1) else null
         wordViewsByFlexboxCache[flexbox]?.let { cached ->
-            if (!cached.hasNestedGroup &&
-                cached.childCount == count &&
+            val structuralMatch = cached.childCount == count &&
                 (count == 0 ||
                     (cached.firstChildRef?.get() === firstChild &&
-                        cached.lastChildRef?.get() === lastChild))
-            ) {
+                        cached.lastChildRef?.get() === lastChild)) &&
+                (!cached.hasNestedGroup || cached.nestedStructureSig == computeNestedStructureSig(flexbox))
+            if (structuralMatch) {
                 var visSig = 0
                 val all = cached.allWords
                 for (i in all.indices) {
@@ -2266,17 +2600,17 @@ internal class AppleLyricsHighlightHooks(
             }
         }
         walk(flexbox)
-        if (!hasNestedGroup) {
-            wordViewsByFlexboxCache[flexbox] = CachedWordViews(
-                childCount = count,
-                firstChildRef = firstChild?.let(::WeakReference),
-                lastChildRef = lastChild?.let(::WeakReference),
-                hasNestedGroup = false,
-                allWords = allOut,
-                visibleSignature = visSig,
-                visibleWords = visOut,
-            )
-        }
+        val nestedSig = if (hasNestedGroup) computeNestedStructureSig(flexbox) else 0
+        wordViewsByFlexboxCache[flexbox] = CachedWordViews(
+            childCount = count,
+            firstChildRef = firstChild?.let(::WeakReference),
+            lastChildRef = lastChild?.let(::WeakReference),
+            hasNestedGroup = hasNestedGroup,
+            nestedStructureSig = nestedSig,
+            allWords = allOut,
+            visibleSignature = visSig,
+            visibleWords = visOut,
+        )
         return visOut
     }
 
@@ -2302,31 +2636,127 @@ internal class AppleLyricsHighlightHooks(
         return true
     }
 
-    private fun readAlphaGradientFadeSizes(container: ViewGroup): Rect? {
-        val w = container.width
-        val h = container.height
-        fadeSizesCache[container]?.let { cached ->
-            if (cached.width == w && cached.height == h) {
-                return cached.fadeSizes
-            }
-        }
-        if (!fadeSizesMethodResolved) {
-            fadeSizesMethodResolved = true
+    private fun readAlphaGradientFadeSpec(
+        container: ViewGroup,
+    ): AppleLyricsCjkHighlightEngine.VerticalEdgeFadeSpec? {
+        val h = container.height.toFloat()
+        if (h <= 0f) return null
+        if (!fadeMethodsResolved) {
+            fadeMethodsResolved = true
+            val clazz = container.javaClass
             fadeSizesMethod = runCatching {
-                container.javaClass.getMethod("getFadeSizes").apply { isAccessible = true }
+                clazz.getMethod("getFadeSizes").apply { isAccessible = true }
+            }.getOrNull()
+            topFadeColorsMethod = runCatching {
+                clazz.getMethod("getTopFadeColors").apply { isAccessible = true }
+            }.getOrNull()
+            topFadePositionsMethod = runCatching {
+                clazz.getMethod("getTopFadePositions").apply { isAccessible = true }
+            }.getOrNull()
+            bottomFadeColorsMethod = runCatching {
+                clazz.getMethod("getBottomFadeColors").apply { isAccessible = true }
+            }.getOrNull()
+            bottomFadePositionsMethod = runCatching {
+                clazz.getMethod("getBottomFadePositions").apply { isAccessible = true }
             }.getOrNull()
         }
-        val method = fadeSizesMethod
-        val rect = if (method != null) {
-            runCatching { method.invoke(container) as? Rect }.getOrNull()
-        } else {
-            null
+        val sizes = fadeSizesMethod?.let { m ->
+            runCatching { m.invoke(container) as? Rect }.getOrNull()
         }
-        fadeSizesCache[container] = CachedFadeSizes(w, h, rect)
-        return rect
+        val topColors = topFadeColorsMethod?.let { m ->
+            runCatching { m.invoke(container) as? IntArray }.getOrNull()
+        }
+        val topPositions = topFadePositionsMethod?.let { m ->
+            runCatching { m.invoke(container) as? FloatArray }.getOrNull()
+        }
+        val bottomColors = bottomFadeColorsMethod?.let { m ->
+            runCatching { m.invoke(container) as? IntArray }.getOrNull()
+        }
+        val bottomPositions = bottomFadePositionsMethod?.let { m ->
+            runCatching { m.invoke(container) as? FloatArray }.getOrNull()
+        }
+        return containerFadeSpecScratch.apply {
+            containerHeight = h
+            paddingTop = container.paddingTop.toFloat()
+            paddingBottom = container.paddingBottom.toFloat()
+            topFadePx = sizes?.top ?: 0
+            bottomFadePx = sizes?.bottom ?: 0
+            this.topColors = topColors
+            this.topPositions = topPositions
+            this.bottomColors = bottomColors
+            this.bottomPositions = bottomPositions
+        }
     }
 
-    private fun readFlexboxMasks(flexbox: ViewGroup): List<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot> {
+    private fun resolveCachedOccluderView(
+        parent: ViewGroup,
+        resId: Int,
+        isTranslations: Boolean,
+    ): View? {
+        if (resId == 0) return null
+        if (occluderParentRef?.get() !== parent) {
+            occluderParentRef = WeakReference(parent)
+            cachedTranslationsButtonRef = null
+            cachedVocalCtrlRef = null
+        }
+        val cached = (if (isTranslations) cachedTranslationsButtonRef else cachedVocalCtrlRef)?.get()
+        if (cached != null && cached.isAttachedToWindow) return cached
+        val found = parent.findViewById<View>(resId)
+        val ref = found?.let(::WeakReference)
+        if (isTranslations) cachedTranslationsButtonRef = ref else cachedVocalCtrlRef = ref
+        return found
+    }
+
+    /**
+     * 收集覆盖在 `recycler_view_gradients` 上方的可见浮动控件（翻译/发音按钮 `translations_button`、
+     * 伴唱人声滑块 `vocal_ctrl`）在容器坐标系中的边界矩形，供 HDR 叠层通过 `canvas.clipOutRect` 裁避。
+     */
+    private fun collectContainerOccluderRects(container: ViewGroup): List<RectF> {
+        occluderRectsScratch.clear()
+        val parent = container.parent as? ViewGroup ?: return occluderRectsScratch
+        container.getLocationOnScreen(tmpContainerLoc)
+        val cLeft = tmpContainerLoc[0]
+        val cTop = tmpContainerLoc[1]
+        val cW = container.width.toFloat()
+        val cH = container.height.toFloat()
+        if (cW <= 0f || cH <= 0f) return occluderRectsScratch
+
+        val transId = resolveResId(container, "translations_button", cachedTranslationsButtonId).also {
+            cachedTranslationsButtonId = it
+        }
+        val vocalId = resolveResId(container, "vocal_ctrl", cachedVocalCtrlId).also {
+            cachedVocalCtrlId = it
+        }
+        var poolIdx = 0
+        fun addIfOccluding(v: View?) {
+            if (v == null || poolIdx >= occluderRectPool.size) return
+            if (v === container || v.visibility != View.VISIBLE || !v.isShown || v.alpha <= 0.05f) return
+            val vw = v.width
+            val vh = v.height
+            if (vw <= 0 || vh <= 0) return
+            v.getLocationOnScreen(tmpOccluderLoc)
+            val l = (tmpOccluderLoc[0] - cLeft).toFloat()
+            val t = (tmpOccluderLoc[1] - cTop).toFloat()
+            val r = l + vw * v.scaleX.coerceAtLeast(0.01f)
+            val b = t + vh * v.scaleY.coerceAtLeast(0.01f)
+            if (r > 0f && b > 0f && l < cW && t < cH) {
+                occluderRectPool[poolIdx++].set(l, t, r, b)
+                occluderRectsScratch.add(occluderRectPool[poolIdx - 1])
+            }
+        }
+        addIfOccluding(resolveCachedOccluderView(parent, transId, isTranslations = true))
+        addIfOccluding(resolveCachedOccluderView(parent, vocalId, isTranslations = false))
+        return occluderRectsScratch
+    }
+
+    private fun resetMaskPools() {
+        rowMasksPoolCursor = 0
+        maskSnapshotPoolCursor = 0
+    }
+
+    private fun readFlexboxMasksPooled(
+        flexbox: ViewGroup,
+    ): List<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot> {
         if (!getAllMasksResolved) {
             getAllMasksResolved = true
             getAllMasksMethod = runCatching {
@@ -2334,7 +2764,11 @@ internal class AppleLyricsHighlightHooks(
             }.getOrNull()
         }
         val method = getAllMasksMethod ?: return emptyList()
-        val rawList = runCatching { method.invoke(flexbox) as? List<*> }.getOrNull() ?: return emptyList()
+        val rawList = try {
+            method.invoke(flexbox) as? List<*>
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
         if (rawList.isEmpty()) return emptyList()
 
         val firstMask = rawList.firstOrNull() ?: return emptyList()
@@ -2346,23 +2780,52 @@ internal class AppleLyricsHighlightHooks(
         val colorsField = maskColorsField ?: return emptyList()
         val positionsField = maskPositionsField
 
-        masksScratch.clear()
+        val outList = if (rowMasksPoolCursor < rowMasksPool.size) {
+            rowMasksPool[rowMasksPoolCursor++].also { it.clear() }
+        } else {
+            ArrayList<AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot>(4).also {
+                rowMasksPool.add(it)
+                rowMasksPoolCursor = rowMasksPool.size
+            }
+        }
         for (i in rawList.indices) {
             val mask = rawList[i] ?: continue
-            val rect = runCatching { rectField.get(mask) as? Rect }.getOrNull() ?: continue
-            val colors = runCatching { colorsField.get(mask) as? IntArray }.getOrNull()
-            val positions = positionsField?.let { f ->
-                runCatching { f.get(mask) as? FloatArray }.getOrNull()
+            val rect = try {
+                rectField.get(mask) as? Rect
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            val colors = try {
+                colorsField.get(mask) as? IntArray
+            } catch (_: Throwable) {
+                null
             }
-            masksScratch.add(
+            val positions = positionsField?.let { f ->
+                try {
+                    f.get(mask) as? FloatArray
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val snapshot = if (maskSnapshotPoolCursor < maskSnapshotPool.size) {
+                maskSnapshotPool[maskSnapshotPoolCursor++].also {
+                    it.rect = rect
+                    it.colors = colors
+                    it.positions = positions
+                }
+            } else {
                 AppleLyricsHighlightHdrRenderer.FlexboxMaskSnapshot(
                     rect = rect,
                     colors = colors,
                     positions = positions,
-                ),
-            )
+                ).also {
+                    maskSnapshotPool.add(it)
+                    maskSnapshotPoolCursor = maskSnapshotPool.size
+                }
+            }
+            outList.add(snapshot)
         }
-        return masksScratch
+        return outList
     }
 
     private fun resolveMaskFields(maskClass: Class<*>) {
@@ -2422,8 +2885,11 @@ internal class AppleLyricsHighlightHooks(
         const val SETTLE_COMPLETE_EPSILON = 0.001f
         /** 容忍单人唱段句末气口与下一句起始的轻微重叠（<=150ms 仍按正常连句同步切句）。 */
         const val APPLE_MINOR_OVERLAP_TOLERANCE_MS = 150f
-        /** Apple Music 原生旧行整行缩放（`kka.g0` `FullWidthAlphaGradientFlexboxLayout`）启动延迟。 */
-        const val APPLE_LINE_SCALE_DOWN_START_DELAY_MS = 50f
+        /** 句尾高光随切句同步收拢的启动延迟与基准时长（0ms 立即温和起收，360ms 内随 kka.g0 同步归零）。 */
+        const val APPLE_LINE_SCALE_DOWN_START_DELAY_MS = 0f
+        const val APPLE_LINE_SCALE_DOWN_DURATION_MS = 360f
+        /** 实测退场后允许继续沿用静态计划的最大剩余时长（略大于 360ms，吸收调度抖动）。 */
+        const val OUTGOING_PLAN_SYNC_TOLERANCE_MS = 420.0
         /** 句末缩回终点较 `nextLineBeginMs` 提前量（约 3 帧），对齐整行缩放并吸收时钟微小抖动。 */
         const val APPLE_SWITCH_END_LEAD_MS = 48f
         /** 退场兜底平滑回落基准时长（C2 smootherStep，避免骤降感）。 */
@@ -2434,6 +2900,18 @@ internal class AppleLyricsHighlightHooks(
 
         internal fun quantizeGlowAlpha(rawAlpha: Int): Int =
             rawAlpha.coerceIn(0, CjkLyricsHighlightPolicy.GLOW_PEAK_ALPHA.toInt())
+
+        internal fun isMaskFeatherIntersectingWord(
+            b0: Float,
+            b25: Float,
+            bMid: Float,
+            b75: Float,
+            b1: Float,
+        ): Boolean {
+            val bMin = minOf(b0, b25, bMid, b75, b1)
+            val bMax = maxOf(b0, b25, bMid, b75, b1)
+            return (bMax - bMin > 0.004f) || (bMid > 0.004f && bMid < 0.996f)
+        }
 
         /**
          * 复现 Apple Music 7.1.0 (1635) `PlayerLyricsViewFragment.f` 的切句提前量与上移动画时长（`480..750ms`）：
@@ -2475,8 +2953,7 @@ internal class AppleLyricsHighlightHooks(
         }
 
         /**
-         * 计算 Apple Music 原生旧行整行缩放启动时刻 `t_switch + 50ms`，
-         * 让句末高光缩回随切句同步起步、同步完成（重叠行或曲末返回 `null`）。
+         * 计算句尾高光随切句同步起收的时刻 `t_switch`（取消 50ms 死等，与上移动画同帧温和起收）。
          */
         internal fun resolveAppleLineSwitchFadeStartMs(
             lineEndMs: Float?,
@@ -2486,6 +2963,35 @@ internal class AppleLyricsHighlightHooks(
             val leaveMs = resolveAppleLyricsLeaveMs(lineEndMs, nextLineBeginMs) ?: return null
             val offsetMs = resolveAppleLineSwitchOffsetMs(lineEndMs, leaveMs)
             return leaveMs - offsetMs + APPLE_LINE_SCALE_DOWN_START_DELAY_MS
+        }
+
+        /**
+         * 计算句尾高光随切句收拢完成时刻 `minOf(t_switch + 360ms, nextLineBegin - 48ms)`：
+         * 保证在 Apple Music `kka.g0` 整行缩回完成前顺滑归零，根除中长间隙切句后滞后缩回与起收停滞。
+         */
+        internal fun resolveAppleLineSwitchFadeEndMs(
+            lineEndMs: Float?,
+            nextLineBeginMs: Float?,
+        ): Float? {
+            val startMs = resolveAppleLineSwitchFadeStartMs(lineEndMs, nextLineBeginMs) ?: return null
+            val leaveMs = resolveAppleLyricsLeaveMs(lineEndMs, nextLineBeginMs) ?: return null
+            return minOf(
+                startMs + APPLE_LINE_SCALE_DOWN_DURATION_MS,
+                leaveMs - APPLE_SWITCH_END_LEAD_MS,
+            )
+        }
+
+        internal fun evaluateSwitchSettleFactor(
+            elapsedMs: Long,
+            startDelayMs: Long = APPLE_LINE_SCALE_DOWN_START_DELAY_MS.toLong(),
+            durationMs: Long = APPLE_LINE_SCALE_DOWN_DURATION_MS.toLong(),
+        ): Float {
+            if (durationMs <= 0L) return 0f
+            if (elapsedMs <= startDelayMs) return 1f
+            val activeElapsed = elapsedMs - startDelayMs
+            if (activeElapsed >= durationMs) return 0f
+            val progress = (activeElapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            return (1f - CjkLyricsHighlightPolicy.ease(progress)).coerceIn(0f, 1f)
         }
 
         internal fun resolveRowActiveForHighlight(
