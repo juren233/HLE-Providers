@@ -22,6 +22,7 @@ internal data class AppleLyricsBlurRuntimeState(
     var suspendedForScroll: Boolean = false,
     var pendingProgrammaticRecenterPosition: Int? = null,
     var lastActivePositions: Set<Int> = emptySet(),
+    var lastFocusPositions: Set<Int> = emptySet(),
     var pendingOutgoingPositions: Set<Int> = emptySet(),
     var outgoingZoneTopByPosition: Map<Int, Float> = emptyMap(),
     var pendingApplyBlur: Runnable? = null,

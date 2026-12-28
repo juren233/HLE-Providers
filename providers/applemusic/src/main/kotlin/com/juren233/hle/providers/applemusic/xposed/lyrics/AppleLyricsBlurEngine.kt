@@ -107,25 +107,29 @@ internal fun AppleLyricsBlurHooks.appleLyricsHasNativeRenderEffect(view: View): 
     }.getOrDefault(false)
 
 internal fun AppleLyricsBlurHooks.applyAppleLyricsBlur(view: View, mode: Int, radiusPx: Int) {
-    if (AppleProviderEnvironment.diagnosticsEnabled) {
-        ProviderLogger.debug(
-            "[LyricsScrollDiag] applyBlur: " +
-                "view=${view.javaClass.simpleName}@${System.identityHashCode(view)}, " +
-                "mode=$mode, radius=$radiusPx"
-        )
-    }
     if (mode == AppleLyricsBlurPolicy.OFF) {
         clearAppleLyricsBlur(view)
         return
     }
     val state = blurState.withRuntimeState(view) { it }
     blurState.markBlurred(view)
-    if (state.blurMode != null && state.blurMode != mode) {
+    val previousMode = state.blurMode
+    val previousTargetRadius = state.targetBlurRadius
+    val targetRadius = radiusPx.coerceAtLeast(0).toFloat()
+    if (AppleProviderEnvironment.diagnosticsEnabled &&
+        (previousMode != mode || previousTargetRadius != targetRadius)
+    ) {
+        ProviderLogger.debug(
+            "[LyricsScrollDiag] applyBlur: " +
+                "view=${view.javaClass.simpleName}@${System.identityHashCode(view)}, " +
+                "mode=$mode, radius=$radiusPx"
+        )
+    }
+    if (previousMode != null && previousMode != mode) {
         cancelAppleLyricsBlurAnimation(view, state, clearEffect = true)
         state.blurMode = null
     }
     state.blurMode = mode
-    val targetRadius = radiusPx.coerceAtLeast(0).toFloat()
     if (!appleLyricsBlurAnimationEnabled()) {
         cancelAppleLyricsBlurAnimation(view, state, clearEffect = true)
         state.currentBlurRadius = targetRadius

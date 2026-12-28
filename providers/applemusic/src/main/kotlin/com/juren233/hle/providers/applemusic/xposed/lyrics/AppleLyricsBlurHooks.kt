@@ -271,6 +271,7 @@ internal class AppleLyricsBlurHooks(
         val recyclerViewAsView = recyclerView as? View ?: return
         val becameSuspended = blurState.withRuntimeState(recyclerViewAsView) { state ->
             state.pendingProgrammaticRecenterPosition = null
+            state.lastFocusPositions = emptySet()
             if (state.suspendedForScroll) {
                 false
             } else {
@@ -319,6 +320,10 @@ internal class AppleLyricsBlurHooks(
 
     private fun completeAppleLyricsProgrammaticRecenter(recyclerView: Any?): Boolean {
         val recyclerViewAsView = recyclerView as? View ?: return false
+        val hasPendingRecenter = blurState.withExistingRuntimeState(recyclerViewAsView) { state ->
+            state.suspendedForScroll && state.pendingProgrammaticRecenterPosition != null
+        } == true
+        if (!hasPendingRecenter) return false
         val adapter = appleRecyclerAdapter(recyclerViewAsView) ?: return false
         val activePositions = appleLyricsActiveAdapterPositions(adapter)
         val positionedChildren = appleLyricsVisiblePositionedChildren(recyclerViewAsView)
@@ -432,6 +437,7 @@ internal class AppleLyricsBlurHooks(
         val state = blurState.withRuntimeState(recyclerView) { it }
         val mode = appleLyricsBlurMode()
         if (mode == AppleLyricsBlurPolicy.OFF) {
+            state.lastFocusPositions = emptySet()
             state.pendingOutgoingPositions = emptySet()
             state.outgoingZoneTopByPosition = emptyMap()
             clearAppleLyricsBlurForRecycler(recyclerView)
@@ -463,6 +469,7 @@ internal class AppleLyricsBlurHooks(
                 currentState.suspendedForScroll = false
                 currentState.pendingProgrammaticRecenterPosition = null
                 currentState.lastActivePositions = emptySet()
+                currentState.lastFocusPositions = emptySet()
                 currentState.pendingOutgoingPositions = emptySet()
                 currentState.outgoingZoneTopByPosition = emptyMap()
             }
@@ -481,6 +488,7 @@ internal class AppleLyricsBlurHooks(
         if (appleLyricsRecyclerScrollState(recyclerView) != APPLE_LYRICS_SCROLL_STATE_IDLE) {
             state.suspendedForScroll = true
             state.pendingProgrammaticRecenterPosition = null
+            state.lastFocusPositions = emptySet()
             clearAppleLyricsBlurForRecycler(recyclerView)
             logAppleLyricsBlurDiagnostic(
                 recyclerView = recyclerView,
@@ -538,53 +546,65 @@ internal class AppleLyricsBlurHooks(
                 currentPositionMs = currentPositionMs,
                 firstLineBeginMs = firstLineBeginMs,
             )
-        if (focusPositions.isEmpty()) {
-            if (shouldBlurBeforeFirstLine) {
-                state.settledAnchorTopY = null
-                state.pendingOutgoingPositions = emptySet()
-                state.outgoingZoneTopByPosition = emptyMap()
-                val radiusByPosition = linkedMapOf<Int, Int>()
-                positionedChildren
-                    .sortedBy(Pair<Int, View>::first)
-                    .forEachIndexed { visibleRowIndex, (position, child) ->
-                        val radiusPx = AppleLyricsBlurPolicy.beforeFirstLineBlurRadiusPx(
-                            mode = mode,
-                            visibleRowIndex = visibleRowIndex,
-                            minRadius = blurRadiusRange.start,
-                            maxRadius = blurRadiusRange.endInclusive,
-                            density = recyclerView.resources.displayMetrics.density,
-                        )
-                        radiusByPosition[position] = radiusPx
-                        applyAppleLyricsBlur(
-                            view = child,
-                            mode = mode,
-                            radiusPx = radiusPx,
-                        )
-                    }
-                logAppleLyricsBlurDiagnostic(
-                    recyclerView = recyclerView,
-                    state = state,
-                    stage = "before_first_line",
-                    mode = mode,
-                    adapter = adapter,
-                    activePositions = activePositions,
-                    instrumentalPositions = instrumentalPositions,
-                    writersCreditsPositions = writersCreditsPositions,
-                    focusPositions = focusPositions,
-                    positionedChildren = positionedChildren,
-                    radiusByPosition = radiusByPosition,
-                    currentPositionMs = currentPositionMs,
-                    firstLineBeginMs = firstLineBeginMs,
-                )
-                if (playbackHooks().isPlaying() && currentPositionMs != null && firstLineBeginMs != null) {
-                    scheduleAppleLyricsBlur(
-                        recyclerView = recyclerView,
-                        delayMs = (firstLineBeginMs - currentPositionMs)
-                            .coerceIn(APPLE_LYRICS_OUTGOING_RECHECK_DELAY_MS, APPLE_LYRICS_BEFORE_FIRST_LINE_RECHECK_MAX_MS),
+        if (focusPositions.isEmpty() && shouldBlurBeforeFirstLine) {
+            state.settledAnchorTopY = null
+            state.lastFocusPositions = emptySet()
+            state.pendingOutgoingPositions = emptySet()
+            state.outgoingZoneTopByPosition = emptyMap()
+            val radiusByPosition = linkedMapOf<Int, Int>()
+            positionedChildren
+                .sortedBy(Pair<Int, View>::first)
+                .forEachIndexed { visibleRowIndex, (position, child) ->
+                    val radiusPx = AppleLyricsBlurPolicy.beforeFirstLineBlurRadiusPx(
+                        mode = mode,
+                        visibleRowIndex = visibleRowIndex,
+                        minRadius = blurRadiusRange.start,
+                        maxRadius = blurRadiusRange.endInclusive,
+                        density = recyclerView.resources.displayMetrics.density,
+                    )
+                    radiusByPosition[position] = radiusPx
+                    applyAppleLyricsBlur(
+                        view = child,
+                        mode = mode,
+                        radiusPx = radiusPx,
                     )
                 }
-                return
+            logAppleLyricsBlurDiagnostic(
+                recyclerView = recyclerView,
+                state = state,
+                stage = "before_first_line",
+                mode = mode,
+                adapter = adapter,
+                activePositions = activePositions,
+                instrumentalPositions = instrumentalPositions,
+                writersCreditsPositions = writersCreditsPositions,
+                focusPositions = focusPositions,
+                positionedChildren = positionedChildren,
+                radiusByPosition = radiusByPosition,
+                currentPositionMs = currentPositionMs,
+                firstLineBeginMs = firstLineBeginMs,
+            )
+            if (playbackHooks().isPlaying() && currentPositionMs != null && firstLineBeginMs != null) {
+                scheduleAppleLyricsBlur(
+                    recyclerView = recyclerView,
+                    delayMs = (firstLineBeginMs - currentPositionMs)
+                        .coerceIn(APPLE_LYRICS_OUTGOING_RECHECK_DELAY_MS, APPLE_LYRICS_BEFORE_FIRST_LINE_RECHECK_MAX_MS),
+                )
             }
+            return
+        }
+
+        val visiblePositionSet = positionedChildren.mapTo(HashSet(positionedChildren.size)) { it.first }
+        val effectiveFocusPositions = resolveAppleLyricsEffectiveBlurFocusPositions(
+            focusPositions = focusPositions,
+            lastFocusPositions = state.lastFocusPositions,
+            visiblePositions = visiblePositionSet,
+            suspendedForScroll = state.suspendedForScroll,
+            shouldBlurBeforeFirstLine = shouldBlurBeforeFirstLine,
+        )
+        val usingRetainedFocus = focusPositions.isEmpty() && effectiveFocusPositions.isNotEmpty()
+        if (effectiveFocusPositions.isEmpty()) {
+            state.lastFocusPositions = emptySet()
             clearAppleLyricsBlurForRecycler(recyclerView)
             logAppleLyricsBlurDiagnostic(
                 recyclerView = recyclerView,
@@ -602,10 +622,12 @@ internal class AppleLyricsBlurHooks(
             )
             return
         }
+
         val focusChildren = positionedChildren.filter { (position, _) ->
-            position in focusPositions
+            position in effectiveFocusPositions
         }
-        if (focusChildren.isEmpty()) {
+        if (focusChildren.isEmpty() && (!usingRetainedFocus || state.settledAnchorTopY == null)) {
+            state.lastFocusPositions = emptySet()
             clearAppleLyricsBlurForRecycler(recyclerView)
             logAppleLyricsBlurDiagnostic(
                 recyclerView = recyclerView,
@@ -616,7 +638,7 @@ internal class AppleLyricsBlurHooks(
                 activePositions = activePositions,
                 instrumentalPositions = instrumentalPositions,
                 writersCreditsPositions = writersCreditsPositions,
-                focusPositions = focusPositions,
+                focusPositions = effectiveFocusPositions,
                 positionedChildren = positionedChildren,
             )
             return
@@ -625,7 +647,9 @@ internal class AppleLyricsBlurHooks(
         val initialAnchorY = recyclerView.height * APPLE_LYRICS_INITIAL_ANCHOR_Y_FRACTION
         val anchorChild = focusChildren.minByOrNull { (_, child) ->
             abs(appleLyricsChildTopY(child) - (state.settledAnchorTopY ?: initialAnchorY))
-        }?.second ?: run {
+        }?.second
+        if (anchorChild == null && state.settledAnchorTopY == null) {
+            state.lastFocusPositions = emptySet()
             clearAppleLyricsBlurForRecycler(recyclerView)
             logAppleLyricsBlurDiagnostic(
                 recyclerView = recyclerView,
@@ -636,14 +660,15 @@ internal class AppleLyricsBlurHooks(
                 activePositions = activePositions,
                 instrumentalPositions = instrumentalPositions,
                 writersCreditsPositions = writersCreditsPositions,
-                focusPositions = focusPositions,
+                focusPositions = effectiveFocusPositions,
                 positionedChildren = positionedChildren,
             )
             return
         }
-        val anchorTopY = appleLyricsChildTopY(anchorChild)
+        val anchorTopY = anchorChild?.let(::appleLyricsChildTopY) ?: state.settledAnchorTopY!!
         val settledAnchorTopY = state.settledAnchorTopY
         if (state.suspendedForScroll) {
+            state.lastFocusPositions = emptySet()
             clearAppleLyricsBlurForRecycler(recyclerView)
             logAppleLyricsBlurDiagnostic(
                 recyclerView = recyclerView,
@@ -658,13 +683,16 @@ internal class AppleLyricsBlurHooks(
                 activePositions = activePositions,
                 instrumentalPositions = instrumentalPositions,
                 writersCreditsPositions = writersCreditsPositions,
-                focusPositions = focusPositions,
+                focusPositions = effectiveFocusPositions,
                 positionedChildren = positionedChildren,
             )
             return
         }
         if (settledAnchorTopY == null) {
             state.settledAnchorTopY = anchorTopY
+        }
+        if (!usingRetainedFocus) {
+            state.lastFocusPositions = effectiveFocusPositions
         }
 
         val radiusByPosition = linkedMapOf<Int, Int>()
@@ -674,7 +702,7 @@ internal class AppleLyricsBlurHooks(
         val outgoingBottomByPosition = linkedMapOf<Int, Int>()
         val currentZoneTopByPosition = linkedMapOf<Int, Int>()
         positionedChildren.forEach { (childPosition, child) ->
-            val rowDistance = focusPositions.minOf { focusPosition ->
+            val rowDistance = effectiveFocusPositions.minOf { focusPosition ->
                 abs(childPosition - focusPosition)
             }
             val isPendingOutgoing = childPosition in pendingOutgoingPositions
@@ -695,7 +723,7 @@ internal class AppleLyricsBlurHooks(
                 rowBottomY = rowBottomY,
                 currentZoneTopY = currentZoneTopY,
             )
-            if (deferBlur) deferredBlurPositions += childPosition
+            if (deferBlur && rowDistance > 0) deferredBlurPositions += childPosition
             val radiusPx = if (deferBlur) {
                 0
             } else {
@@ -714,26 +742,33 @@ internal class AppleLyricsBlurHooks(
                 radiusPx = radiusPx,
             )
         }
-        state.pendingOutgoingPositions = deferredBlurPositions
-        state.outgoingZoneTopByPosition = outgoingZoneTopByPosition
-            .filterKeys { it in deferredBlurPositions }
+        if (!usingRetainedFocus) {
+            state.pendingOutgoingPositions = deferredBlurPositions
+            state.outgoingZoneTopByPosition = outgoingZoneTopByPosition
+                .filterKeys { it in deferredBlurPositions }
+        } else {
+            // 保留上一焦点等待间奏指示器展开期间，保住刚退出行的 pendingOutgoingPositions，
+            // 以便间奏指示器展开并上推上一行时仍可走顺滑的延后模糊轨迹，同时不触发无意义 16ms 空转轮询。
+            state.outgoingZoneTopByPosition = outgoingZoneTopByPosition
+                .filterKeys { it in state.pendingOutgoingPositions }
+        }
         logAppleLyricsBlurDiagnostic(
             recyclerView = recyclerView,
             state = state,
-            stage = "applied",
+            stage = if (usingRetainedFocus) "applied_retained" else "applied",
             mode = mode,
             adapter = adapter,
             activePositions = activePositions,
             instrumentalPositions = instrumentalPositions,
             writersCreditsPositions = writersCreditsPositions,
-            focusPositions = focusPositions,
+            focusPositions = effectiveFocusPositions,
             positionedChildren = positionedChildren,
             radiusByPosition = radiusByPosition,
             deferredBlurPositions = deferredBlurPositions,
             outgoingBottomByPosition = outgoingBottomByPosition,
             currentZoneTopByPosition = currentZoneTopByPosition,
         )
-        if (deferredBlurPositions.isNotEmpty()) {
+        if (!usingRetainedFocus && deferredBlurPositions.isNotEmpty()) {
             scheduleAppleLyricsBlur(
                 recyclerView = recyclerView,
                 delayMs = APPLE_LYRICS_OUTGOING_RECHECK_DELAY_MS,

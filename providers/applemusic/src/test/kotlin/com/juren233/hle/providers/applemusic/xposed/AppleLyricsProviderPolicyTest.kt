@@ -172,6 +172,78 @@ class AppleLyricsProviderPolicyTest {
     }
 
     @Test
+    fun `retains previous blur focus during brief empty gap before instrumental indicator expands`() {
+        assertEquals(
+            setOf(11),
+            resolveAppleLyricsEffectiveBlurFocusPositions(
+                focusPositions = emptySet(),
+                lastFocusPositions = setOf(11),
+                visiblePositions = setOf(10, 11, 13, 14, 15, 16, 17, 18),
+                suspendedForScroll = false,
+                shouldBlurBeforeFirstLine = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `retains collapsed instrumental focus within visible adapter range before next line activates`() {
+        assertEquals(
+            setOf(12),
+            resolveAppleLyricsEffectiveBlurFocusPositions(
+                focusPositions = emptySet(),
+                lastFocusPositions = setOf(12),
+                visiblePositions = setOf(10, 11, 13, 14, 15),
+                suspendedForScroll = false,
+                shouldBlurBeforeFirstLine = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `does not retain previous blur focus when suspended, before first line, unsynced, or off screen`() {
+        assertEquals(
+            emptySet<Int>(),
+            resolveAppleLyricsEffectiveBlurFocusPositions(
+                focusPositions = emptySet(),
+                lastFocusPositions = setOf(11),
+                visiblePositions = setOf(10, 11, 13),
+                suspendedForScroll = true,
+                shouldBlurBeforeFirstLine = false,
+            ),
+        )
+        assertEquals(
+            emptySet<Int>(),
+            resolveAppleLyricsEffectiveBlurFocusPositions(
+                focusPositions = emptySet(),
+                lastFocusPositions = setOf(11),
+                visiblePositions = setOf(10, 11, 13),
+                suspendedForScroll = false,
+                shouldBlurBeforeFirstLine = true,
+            ),
+        )
+        assertEquals(
+            emptySet<Int>(),
+            resolveAppleLyricsEffectiveBlurFocusPositions(
+                focusPositions = emptySet(),
+                lastFocusPositions = emptySet(),
+                visiblePositions = setOf(0, 1, 2, 3),
+                suspendedForScroll = false,
+                shouldBlurBeforeFirstLine = false,
+            ),
+        )
+        assertEquals(
+            emptySet<Int>(),
+            resolveAppleLyricsEffectiveBlurFocusPositions(
+                focusPositions = emptySet(),
+                lastFocusPositions = setOf(2),
+                visiblePositions = setOf(10, 11, 13),
+                suspendedForScroll = false,
+                shouldBlurBeforeFirstLine = false,
+            ),
+        )
+    }
+
+    @Test
     fun `outgoing lyric stays clear until its bottom leaves the current line zone`() {
         assertTrue(
             shouldDeferAppleLyricsOutgoingBlur(

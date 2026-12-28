@@ -62,6 +62,9 @@ internal fun AppleMusicProviderOrchestrator.initializeContentUiLanguage() {
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MIN_RADIUS_PX,
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_ADVANCED_LYRICS_BLUR_MAX_RADIUS_PX ->
                 lyricsPlayback.lyricsHooks.onAppleLyricsDisplayPreferenceChanged(AppleLyricsDisplayPreference.BLUR)
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_COMPLETE_CJK_LYRICS_HIGHLIGHT,
+            AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_LYRICS_HIGHLIGHT_HDR ->
+                lyricsPlayback.lyricsHooks.onAppleLyricsDisplayPreferenceChanged(AppleLyricsDisplayPreference.HIGHLIGHT)
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT,
             AppleMusicPreferenceKeys.KEY_HOOK_APPLE_MUSIC_FOLLOW_SYSTEM_FONT_WEIGHT ->
                 lyricsPlayback.lyricsHooks.onAppleLyricsDisplayPreferenceChanged(AppleLyricsDisplayPreference.FONT)

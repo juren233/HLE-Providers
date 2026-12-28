@@ -68,6 +68,7 @@ import com.juren233.hle.providers.applemusic.xposed.hooks.AppleDebugNetworkHooks
 import com.juren233.hle.providers.applemusic.xposed.hooks.AppleFrameworkMetadataHooks
 import com.juren233.hle.providers.applemusic.xposed.hooks.ApplePlaybackHooks
 import com.juren233.hle.providers.applemusic.xposed.hooks.FunctionalAppleMusicHookModule
+import com.juren233.hle.providers.applemusic.xposed.lyrics.AppleLyricsHighlightHooks
 import com.juren233.hle.providers.applemusic.xposed.lyrics.AppleOnlineSourceMenuHooks
 import com.juren233.hle.providers.applemusic.xposed.internal.ThreadLocalReentryGuard
 import com.juren233.hle.providers.applemusic.xposed.internal.ThreadLocalStack
@@ -205,6 +206,16 @@ internal class AppleLyricsSupplementHooks(
             preferences = preferences,
             playbackHooks = playbackHooks,
             currentFragment = { presentationBinding.fragment() },
+        )
+    }
+    internal val highlightHooks by lazy {
+        AppleLyricsHighlightHooks(
+            runtime = runtime,
+            preferences = preferences,
+            playbackHooks = playbackHooks,
+            blurHooks = { blurHooks },
+            currentFragment = { presentationBinding.fragment() },
+            currentSongId = ::currentSongId,
         )
     }
     internal val diagnostics by lazy {
@@ -635,6 +646,8 @@ internal class AppleLyricsSupplementHooks(
 
     fun refreshAppleLyricsBlurEffect() = blurHooks.refreshAppleLyricsBlurEffect()
 
+    fun refreshAppleLyricsHighlight() = highlightHooks.onPreferenceChanged()
+
     fun refreshAppleSystemFont() = systemFontHooks.refreshAppleSystemFont()
 
     fun refreshAppleSystemFontWeight() = refreshAppleSystemFont()
@@ -882,6 +895,8 @@ internal class AppleLyricsSupplementHooks(
     fun hookAppleSystemFontWeight() = systemFontHooks.hookAppleSystemFontWeight()
 
     fun hookAppleLyricsBlurEffect() = blurHooks.hookAppleLyricsBlurEffect()
+
+    fun hookAppleLyricsHighlight() = highlightHooks.hookAppleLyricsHighlight()
 
     fun hookAppleLyricsBindingDiagnostics() = diagnostics.hookAppleLyricsBindingDiagnostics()
 

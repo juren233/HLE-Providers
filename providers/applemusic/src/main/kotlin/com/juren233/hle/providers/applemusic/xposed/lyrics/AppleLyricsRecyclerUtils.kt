@@ -113,19 +113,44 @@ internal fun AppleLyricsBlurHooks.appleLyricsRecyclerScrollState(recyclerView: A
         (AppleReflection.call(recyclerView, "getScrollState") as? Number)?.toInt()
     }.getOrNull() ?: AppleLyricsBlurHooks.APPLE_LYRICS_SCROLL_STATE_IDLE
 
-internal fun AppleLyricsBlurHooks.appleLyricsActiveAdapterPositions(adapter: Any): Set<Int> =
-    ((runCatching {
-        AppleReflection.call(
-            adapter,
+private val activePositionsMethodCache = ConcurrentHashMap<Class<*>, Method>()
+private val missingActivePositionsClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+internal fun AppleLyricsBlurHooks.appleLyricsActiveAdapterPositions(adapter: Any): Set<Int> {
+    val clazz = adapter.javaClass
+    var method = activePositionsMethodCache[clazz]
+    if (method == null) {
+        if (clazz in missingActivePositionsClasses) return emptySet()
+        val methodName = runCatching {
             lyricsAdapterMember(
                 adapter,
                 AppleMusicRuntimeMember.LYRICS_ADAPTER_ACTIVE_POSITIONS_METHOD,
-            ),
-        )
-    }.getOrNull() as? Iterable<*>)
-        ?.mapNotNull { (it as? Number)?.toInt()?.takeIf { position -> position >= 0 } }
-        ?.toSet())
-        .orEmpty()
+            )
+        }.getOrNull() ?: return emptySet()
+        method = generateSequence(clazz) { it.superclass }
+            .flatMap { it.declaredMethods.asSequence() }
+            .firstOrNull { candidate ->
+                candidate.name == methodName &&
+                    !Modifier.isStatic(candidate.modifiers) &&
+                    candidate.parameterCount == 0
+            }
+            ?.apply { isAccessible = true }
+        if (method != null) {
+            activePositionsMethodCache[clazz] = method
+        } else {
+            missingActivePositionsClasses.add(clazz)
+            return emptySet()
+        }
+    }
+    val raw = runCatching { method.invoke(adapter) as? Iterable<*> }.getOrNull() ?: return emptySet()
+    val result = LinkedHashSet<Int>(4)
+    for (item in raw) {
+        val pos = (item as? Number)?.toInt() ?: continue
+        if (pos >= 0) result.add(pos)
+    }
+    return if (result.isEmpty()) emptySet() else result
+}
 
 internal fun AppleLyricsBlurHooks.appleLyricsLineBeginMs(
     adapter: Any,
@@ -292,46 +317,104 @@ internal fun AppleLyricsBlurHooks.appleLyricsWritersCreditsAdapterPositions(
     position.takeIf { appleLyricsAdapterItemViewType(adapter, position) == 1 }
 }.toSet()
 
-internal fun AppleLyricsBlurHooks.appleLyricsAdapterItemViewType(adapter: Any, position: Int): Int? =
-    runCatching {
-        (AppleReflection.call(adapter, "getItemViewType", position) as? Number)?.toInt()
-    }.getOrNull() ?: runCatching {
-        (AppleReflection.call(
+private val itemViewTypeMethodCache = ConcurrentHashMap<Class<*>, Method>()
+private val missingItemViewTypeClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+@Volatile
+private var cachedInstrumentalRootId: Int = -1
+
+internal fun AppleLyricsBlurHooks.resolveAppleLyricsItemViewTypeMethod(adapter: Any): Method? {
+    val clazz = adapter.javaClass
+    itemViewTypeMethodCache[clazz]?.let { return it }
+    if (clazz in missingItemViewTypeClasses) return null
+    val profiledName = runCatching {
+        lyricsAdapterMember(
             adapter,
-            lyricsAdapterMember(
-                adapter,
-                AppleMusicRuntimeMember.LYRICS_ADAPTER_ITEM_VIEW_TYPE_METHOD,
-            ),
-            position,
-        ) as? Number)?.toInt()
+            AppleMusicRuntimeMember.LYRICS_ADAPTER_ITEM_VIEW_TYPE_METHOD,
+        )
     }.getOrNull()
+    val names = if (profiledName != null && profiledName != "getItemViewType") {
+        arrayOf(profiledName, "getItemViewType")
+    } else {
+        arrayOf("getItemViewType")
+    }
+    for (name in names) {
+        val resolved = generateSequence(clazz) { it.superclass }
+            .flatMap { it.declaredMethods.asSequence() }
+            .firstOrNull { method ->
+                method.name == name &&
+                    !Modifier.isStatic(method.modifiers) &&
+                    method.returnType == Int::class.javaPrimitiveType &&
+                    method.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
+            }
+            ?.apply { isAccessible = true }
+        if (resolved != null) {
+            itemViewTypeMethodCache[clazz] = resolved
+            missingItemViewTypeClasses.remove(clazz)
+            return resolved
+        }
+    }
+    missingItemViewTypeClasses.add(clazz)
+    return null
+}
+
+internal fun AppleLyricsBlurHooks.appleLyricsAdapterItemViewType(adapter: Any, position: Int): Int? {
+    val method = resolveAppleLyricsItemViewTypeMethod(adapter) ?: return null
+    return runCatching {
+        (method.invoke(adapter, position) as? Number)?.toInt()
+    }.getOrNull()
+}
 
 internal fun AppleLyricsBlurHooks.appleLyricsIsInstrumentalIndicator(view: View): Boolean {
-    val rootId = runCatching {
-        view.resources.getIdentifier(
-            "lyrics_instrumental_root",
-            "id",
-            AppleLyricsBlurHooks.APPLE_MUSIC_PACKAGE,
-        )
-    }.getOrDefault(0)
+    var rootId = cachedInstrumentalRootId
+    if (rootId < 0) {
+        rootId = runCatching {
+            view.resources.getIdentifier(
+                "lyrics_instrumental_root",
+                "id",
+                AppleLyricsBlurHooks.APPLE_MUSIC_PACKAGE,
+            )
+        }.getOrDefault(0)
+        cachedInstrumentalRootId = rootId
+    }
     return rootId != 0 && view.findViewById<View>(rootId) != null
+}
+
+private val missingChildAdapterPositionClasses =
+    Collections.newSetFromMap(ConcurrentHashMap<Class<*>, Boolean>())
+
+internal fun findNamedAppleLyricsChildAdapterPositionMethod(clazz: Class<*>): Method? =
+    generateSequence(clazz) { it.superclass }
+        .flatMap { it.declaredMethods.asSequence() }
+        .firstOrNull { method ->
+            method.name == "getChildAdapterPosition" &&
+                !Modifier.isStatic(method.modifiers) &&
+                method.returnType == Int::class.javaPrimitiveType &&
+                method.parameterTypes.contentEquals(arrayOf(View::class.java))
+        }
+        ?.apply { isAccessible = true }
+
+internal fun AppleLyricsBlurHooks.resolveAppleLyricsChildAdapterPositionMethod(clazz: Class<*>): Method? {
+    blurState.childAdapterPositionMethod(clazz)?.let { return it }
+    if (clazz in missingChildAdapterPositionClasses) return null
+    val resolved = findNamedAppleLyricsChildAdapterPositionMethod(clazz)
+        ?: findAppleLyricsChildAdapterPositionMethod(clazz)
+    if (resolved != null) {
+        blurState.rememberChildAdapterPositionMethod(clazz, resolved)
+        missingChildAdapterPositionClasses.remove(clazz)
+        return resolved
+    }
+    missingChildAdapterPositionClasses.add(clazz)
+    return null
 }
 
 internal fun AppleLyricsBlurHooks.appleLyricsChildAdapterPosition(recyclerView: Any, child: View): Int {
     val recyclerViewAsView = recyclerView as? View ?: return -1
-    val namedPosition = runCatching {
-        (AppleReflection.call(recyclerViewAsView, "getChildAdapterPosition", child) as? Number)
-            ?.toInt()
-    }.getOrNull()?.takeIf { it >= 0 }
-    if (namedPosition != null) return namedPosition
-
-    val method = blurState.childAdapterPositionMethod(recyclerViewAsView.javaClass)
-        ?: findAppleLyricsChildAdapterPositionMethod(recyclerViewAsView.javaClass)?.also {
-            blurState.rememberChildAdapterPositionMethod(recyclerViewAsView.javaClass, it)
-        }
-        ?: return -1
+    val method = resolveAppleLyricsChildAdapterPositionMethod(recyclerViewAsView.javaClass) ?: return -1
     return runCatching {
-        (method.invoke(null, child) as? Number)?.toInt()
+        val target = if (Modifier.isStatic(method.modifiers)) null else recyclerViewAsView
+        (method.invoke(target, child) as? Number)?.toInt()
     }.getOrNull()?.takeIf { it >= 0 } ?: -1
 }
 
@@ -346,11 +429,6 @@ internal fun AppleLyricsBlurHooks.findAppleLyricsChildAdapterPositionMethod(claz
         ?.apply { isAccessible = true }
 
 internal fun AppleLyricsBlurHooks.appleLyricsChildViewHolder(recyclerView: Any, child: View): Any? {
-    val named = runCatching {
-        AppleReflection.call(recyclerView, "getChildViewHolder", child)
-    }.getOrNull()
-    if (named != null) return named
-
     val recyclerViewAsView = recyclerView as? View ?: return null
     val methods = blurState.childViewHolderMethods(recyclerViewAsView.javaClass)
         ?: findAppleLyricsChildViewHolderMethods(recyclerViewAsView.javaClass).also {
@@ -363,11 +441,20 @@ internal fun AppleLyricsBlurHooks.appleLyricsChildViewHolder(recyclerView: Any, 
     return null
 }
 
-internal fun AppleLyricsBlurHooks.findAppleLyricsChildViewHolderMethods(clazz: Class<*>): List<Method> =
-    generateSequence(clazz) { it.superclass }
+internal fun AppleLyricsBlurHooks.findAppleLyricsChildViewHolderMethods(clazz: Class<*>): List<Method> {
+    val named = generateSequence(clazz) { it.superclass }
+        .flatMap { it.declaredMethods.asSequence() }
+        .firstOrNull { method ->
+            method.name == "getChildViewHolder" &&
+                !Modifier.isStatic(method.modifiers) &&
+                method.parameterTypes.contentEquals(arrayOf(View::class.java))
+        }
+        ?.apply { isAccessible = true }
+    val obfuscated = generateSequence(clazz) { it.superclass }
         .flatMap { it.declaredMethods.asSequence() }
         .filter { method ->
-            !Modifier.isStatic(method.modifiers) &&
+            method !== named &&
+                !Modifier.isStatic(method.modifiers) &&
                 method.parameterTypes.contentEquals(arrayOf(View::class.java)) &&
                 // The host bundles an obfuscated androidx whose ViewHolder is RecyclerView$<x>;
                 // class identity against our own androidx copy is not usable here.
@@ -375,6 +462,8 @@ internal fun AppleLyricsBlurHooks.findAppleLyricsChildViewHolderMethods(clazz: C
         }
         .map { it.apply { isAccessible = true } }
         .toList()
+    return if (named != null) listOf(named) + obfuscated else obfuscated
+}
 
 /**
  * Apple 的歌词 holder 用 String 字段缓存上一轮绑定文本；缓存命中时 `onBindViewHolder`
@@ -439,9 +528,7 @@ internal fun AppleLyricsBlurHooks.logAppleLyricsBlurDiagnostic(
         state.pendingProgrammaticRecenterPosition,
         radiusByPosition,
         deferredBlurPositions.sorted(),
-        outgoingBottomByPosition,
         currentZoneTopByPosition,
-        currentPositionMs,
         firstLineBeginMs,
         nativeRenderEffectCount,
     ).joinToString("|")

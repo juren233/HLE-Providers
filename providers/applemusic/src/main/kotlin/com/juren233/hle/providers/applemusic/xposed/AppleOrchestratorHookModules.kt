@@ -353,6 +353,10 @@ internal fun AppleMusicProviderOrchestrator.hookModules() = listOf(
         installer = { lyricsPlayback.lyricsHooks.hookAppleLyricsBlurEffect() },
     ),
     FunctionalAppleMusicHookModule(
+        "hookAppleLyricsHighlight",
+        installer = { lyricsPlayback.lyricsHooks.hookAppleLyricsHighlight() },
+    ),
+    FunctionalAppleMusicHookModule(
         "hookAppleLyricsUiDiagnostics",
         debugOnly = true,
         installer = { lyricsPlayback.lyricsHooks.hookAppleLyricsUiDiagnostics() },

@@ -551,6 +551,32 @@ internal fun appleLyricsBlurFocusPositions(
     return activePositions + trailingWritersCredits
 }
 
+/**
+ * 在已建立焦点的同步歌词播放期间，处理「行末唱完 → 间奏指示器尚未展开」或「间奏收起 → 下一行尚未激活」
+ * 的短暂空焦点窗口：只要未处于手动滚动暂停、未在首句之前且上一焦点仍在当前可见适配器区间内，
+ * 就沿用上一焦点保持其余行的模糊状态，避免整页模糊瞬间全部失效闪烁。
+ */
+internal fun resolveAppleLyricsEffectiveBlurFocusPositions(
+    focusPositions: Set<Int>,
+    lastFocusPositions: Set<Int>,
+    visiblePositions: Set<Int>,
+    suspendedForScroll: Boolean,
+    shouldBlurBeforeFirstLine: Boolean,
+): Set<Int> {
+    if (focusPositions.isNotEmpty()) return focusPositions
+    if (suspendedForScroll || shouldBlurBeforeFirstLine) return emptySet()
+    if (lastFocusPositions.isEmpty() || visiblePositions.isEmpty()) return emptySet()
+    var minVisible = Int.MAX_VALUE
+    var maxVisible = Int.MIN_VALUE
+    for (position in visiblePositions) {
+        if (position < minVisible) minVisible = position
+        if (position > maxVisible) maxVisible = position
+    }
+    return lastFocusPositions.filterTo(linkedSetOf()) { position ->
+        position in minVisible..maxVisible
+    }
+}
+
 internal fun shouldDeferAppleLyricsOutgoingBlur(
     isPendingOutgoing: Boolean,
     rowBottomY: Float?,

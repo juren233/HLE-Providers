@@ -34,7 +34,7 @@ internal fun AppleLyricsSupplementHooks.appleRecyclerNotifyDataSetChanged(adapte
     blurHooks.appleRecyclerNotifyDataSetChanged(adapter)
 
 internal fun AppleLyricsSupplementHooks.onlineTranslationForNativeLine(line: Any?): String? {
-    if (line == null) return null
+    if (line == null || !hasAnyOnlineTranslation(currentAppleLyricsSongId)) return null
     val begin = (
         lyricsNativeCall(line, AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD) as? Number
         )?.toLong()
@@ -74,7 +74,13 @@ internal fun AppleLyricsSupplementHooks.hasAnyOnlineTranslation(songId: String?)
 // 翻译可用性，Apple 会在无翻译的 LB 歌曲菜单里渲染无效的「隐藏翻译」项。
 
 internal fun AppleLyricsSupplementHooks.onlinePronunciationForNativeLine(line: Any?): String? {
-    if (line == null || !presentsOnlinePronunciation(currentAppleLyricsSongId)) return null
+    if (
+        line == null ||
+        !presentsOnlinePronunciation(currentAppleLyricsSongId) ||
+        !nativeOnlineTranslationStore.hasPronunciation(currentAppleLyricsSongId)
+    ) {
+        return null
+    }
     if (shouldHideMandarinPronunciation()) return null
     val begin = (
         lyricsNativeCall(line, AppleMusicRuntimeMember.LYRICS_NATIVE_BEGIN_METHOD) as? Number
@@ -176,51 +182,36 @@ internal fun AppleLyricsSupplementHooks.nativePronunciationLanguages(songNative:
 
 internal fun AppleLyricsSupplementHooks.nativeVectorItems(vector: Any?, limit: Int): List<Any> {
     vector ?: return emptyList()
-    val size = nativeVectorSize(vector)
-    return buildList {
-        repeat(minOf(size, limit)) { index ->
-            val pointer = runCatching {
-                lyricsNativeCall(
-                    vector,
-                    AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD,
-                    index.toLong(),
-                )
-            }.recoverCatching {
-                lyricsNativeCall(
-                    vector,
-                    AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD,
-                    index,
-                )
-            }.getOrNull() ?: return@repeat
-            val value = runCatching {
-                lyricsNativeCall(pointer, AppleMusicRuntimeMember.LYRICS_NATIVE_POINTER_GET_METHOD)
-            }.getOrNull() ?: pointer
-            add(value)
-        }
+    val size = minOf(nativeVectorSize(vector), limit)
+    if (size <= 0) return emptyList()
+    val getMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD)
+    val ptrGetMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_POINTER_GET_METHOD)
+    val result = ArrayList<Any>(size)
+    for (index in 0 until size) {
+        val pointer = runCatching {
+            AppleReflection.callIndexed(vector, getMethod, index)
+        }.getOrNull() ?: continue
+        val value = runCatching {
+            AppleReflection.call(pointer, ptrGetMethod)
+        }.getOrNull() ?: pointer
+        result.add(value)
     }
+    return result
 }
 
 internal fun AppleLyricsSupplementHooks.nativeVectorStrings(vector: Any?, limit: Int = 16): List<String> {
     vector ?: return emptyList()
     val size = minOf(nativeVectorSize(vector), limit)
-    return buildList {
-        repeat(size) { index ->
-            val value = runCatching {
-                lyricsNativeCall(
-                    vector,
-                    AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD,
-                    index.toLong(),
-                ) as? String
-            }.recoverCatching {
-                lyricsNativeCall(
-                    vector,
-                    AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD,
-                    index,
-                ) as? String
-            }.getOrNull()?.takeIf(String::isNotBlank)
-            if (value != null) add(value)
-        }
+    if (size <= 0) return emptyList()
+    val getMethod = lyricsRuntimeMember(AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD)
+    val result = ArrayList<String>(size)
+    for (index in 0 until size) {
+        val value = runCatching {
+            AppleReflection.callIndexed(vector, getMethod, index) as? String
+        }.getOrNull()?.takeIf(String::isNotBlank)
+        if (value != null) result.add(value)
     }
+    return result
 }
 
 internal fun AppleLyricsSupplementHooks.nativeVectorSize(vector: Any?): Int = vector?.let {

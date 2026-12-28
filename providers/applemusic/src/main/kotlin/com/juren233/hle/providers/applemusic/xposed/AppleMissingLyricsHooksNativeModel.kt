@@ -416,15 +416,7 @@ internal fun AppleMissingLyricsHooks.nativeVectorSize(vector: Any): Int = runCat
 
 internal fun AppleMissingLyricsHooks.nativeVectorNativeItem(vector: Any, index: Int): Any? {
     val pointer = runCatching {
-        AppleReflection.call(
-            vector,
-            lyricsNativeTarget.runtimeMemberName(
-                AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD
-            ),
-            index.toLong(),
-        )
-    }.recoverCatching {
-        AppleReflection.call(
+        AppleReflection.callIndexed(
             vector,
             lyricsNativeTarget.runtimeMemberName(
                 AppleMusicRuntimeMember.LYRICS_NATIVE_VECTOR_GET_METHOD

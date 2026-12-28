@@ -6,7 +6,7 @@
 package com.juren233.hle.providers.applemusic.xposed
 
 /** Preferences dispatch only presentation work, never source requests. */
-internal enum class AppleLyricsDisplayPreference { TEXT, PRONUNCIATION, BLUR, FONT }
+internal enum class AppleLyricsDisplayPreference { TEXT, PRONUNCIATION, BLUR, HIGHLIGHT, FONT }
 
 internal fun AppleLyricsSupplementHooks.onAppleLyricsDisplayPreferenceChanged(event: AppleLyricsDisplayPreference) {
     when (event) {
@@ -16,6 +16,7 @@ internal fun AppleLyricsSupplementHooks.onAppleLyricsDisplayPreferenceChanged(ev
             refreshAppleLyricsSupplementPresentation()
         }
         AppleLyricsDisplayPreference.BLUR -> refreshAppleLyricsBlurEffect()
+        AppleLyricsDisplayPreference.HIGHLIGHT -> refreshAppleLyricsHighlight()
         AppleLyricsDisplayPreference.FONT -> refreshAppleSystemFont()
     }
 }

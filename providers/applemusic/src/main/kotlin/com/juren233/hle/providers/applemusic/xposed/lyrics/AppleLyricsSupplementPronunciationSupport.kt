@@ -42,7 +42,9 @@ internal fun AppleLyricsSupplementHooks.hookAppleLyricTextGetter(clazz: Class<*>
                     fallback = { onlineTranslationForNativeLine(chain.thisObject) },
                 ).text
                 val result = AppleLyricTextTransform.transform(text) ?: original
-                if (AppleProviderEnvironment.diagnosticsEnabled) {
+                if (AppleProviderEnvironment.diagnosticsEnabled &&
+                    (!originalText.isNullOrEmpty() || !text.isNullOrEmpty())
+                ) {
                     ProviderLogger.debug(
                         "[LyricsScrollDiag] getTranslationText: line=${System.identityHashCode(chain.thisObject)}, " +
                             appleLyricTextLengthSummary(originalText, text, result)
@@ -572,10 +574,13 @@ private fun AppleLyricsSupplementHooks.diagnoseApplePronunciationWordBuilderInpu
     method: java.lang.reflect.Method,
     args: List<Any?>,
 ) {
+    val cacheMap = args.getOrNull(1) as? Map<*, *>
+    if (cacheMap.isNullOrEmpty()) return
     val words = debugAppleWordTimings(args.firstOrNull())
-    val cacheKeys = (args.getOrNull(1) as? Map<*, *>)?.keys.orEmpty()
+    val cacheKeys = cacheMap.keys
     val duplicateBegins = words.groupBy { it.begin }.filterValues { it.size > 1 }
     val duplicateIds = words.groupBy { it.wordId }.filterValues { it.size > 1 }
+    if (duplicateBegins.isEmpty() && duplicateIds.isEmpty()) return
     val beginHits = words.count { it.begin in cacheKeys }
     val idHits = words.count { it.wordId in cacheKeys }
     AppleCrashTrace.record {
@@ -583,14 +588,12 @@ private fun AppleLyricsSupplementHooks.diagnoseApplePronunciationWordBuilderInpu
             "dupBegin=${duplicateBegins.size} dupId=${duplicateIds.size} " +
             "cacheKeys=${cacheKeys.size} hitsByBegin=$beginHits hitsById=$idHits"
     }
-    if (duplicateBegins.isNotEmpty() || duplicateIds.isNotEmpty()) {
-        ProviderLogger.diagnostic(
-            "Apple Music 逐词行重建输入存在重复起点或词ID: method=${method.name}/" +
-                "${method.parameterCount}, song=$currentAppleLyricsSongId, words=${words.size}, " +
-                "cacheKeys=${cacheKeys.size}, hitsByBegin=$beginHits, hitsById=$idHits, " +
-                "detail=${debugAppleWordTimings(words)}"
-        )
-    }
+    ProviderLogger.diagnostic(
+        "Apple Music 逐词行重建输入存在重复起点或词ID: method=${method.name}/" +
+            "${method.parameterCount}, song=$currentAppleLyricsSongId, words=${words.size}, " +
+            "cacheKeys=${cacheKeys.size}, hitsByBegin=$beginHits, hitsById=$idHits, " +
+            "detail=${debugAppleWordTimings(words)}"
+    )
 }
 
 private fun AppleLyricsSupplementHooks.debugAppleOfficialPronunciationAlignment(

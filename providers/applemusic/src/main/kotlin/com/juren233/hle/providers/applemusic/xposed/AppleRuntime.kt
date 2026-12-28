@@ -11,6 +11,7 @@ import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
 internal object ProviderLogger {
@@ -79,6 +80,11 @@ internal fun findUniqueProfiledMethod(
     ?.apply { isAccessible = true }
 
 internal object AppleReflection {
+    private class CachedIndexedMethod(
+        val method: Method,
+        val takesLong: Boolean,
+    )
+
     private val methodsByClass =
         ConcurrentHashMap<Class<*>, Map<String, List<Method>>>()
     private val fieldsByClass =
@@ -87,6 +93,10 @@ internal object AppleReflection {
         ConcurrentHashMap<Class<*>, List<Field>>()
     private val zeroArgMethodsByClass =
         ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Method>>()
+    private val indexedMethodsByClass =
+        ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, CachedIndexedMethod>>()
+    private val missingIndexedMethodsByClass =
+        ConcurrentHashMap<Class<*>, MutableSet<String>>()
 
     /**
      * 类及其父类声明的全部字段，顺序同自身到父类逐级 `declaredFields`。
@@ -123,6 +133,55 @@ internal object AppleReflection {
         } ?: throw NoSuchMethodException("${instance.javaClass.name}#$name/${args.size}")
         method.isAccessible = true
         return method.invoke(instance, *args)
+    }
+
+    /**
+     * 调用接收单个整数下标（`int` 或 `long`）的方法，按 `(Class, name)` 缓存实际参数类型，
+     * 消除热路径先试 `Long` 抛 `NoSuchMethodException` 再回退 `Int` 的异常栈开销。
+     */
+    fun callIndexed(instance: Any, name: String, index: Int): Any? {
+        val clazz = instance.javaClass
+        val cached = indexedMethod(clazz, name)
+            ?: throw NoSuchMethodException("${clazz.name}#$name/(int|long)")
+        return if (cached.takesLong) {
+            cached.method.invoke(instance, index.toLong())
+        } else {
+            cached.method.invoke(instance, index)
+        }
+    }
+
+    private fun indexedMethod(clazz: Class<*>, name: String): CachedIndexedMethod? {
+        indexedMethodsByClass[clazz]?.get(name)?.let { return it }
+        if (missingIndexedMethodsByClass[clazz]?.contains(name) == true) return null
+        val candidates = methodsNamed(clazz, name)
+        var intMatch: Method? = null
+        var longMatch: Method? = null
+        for (candidate in candidates) {
+            if (Modifier.isStatic(candidate.modifiers) || candidate.parameterCount != 1) continue
+            when (candidate.parameterTypes[0]) {
+                Int::class.javaPrimitiveType -> if (intMatch == null) intMatch = candidate
+                Long::class.javaPrimitiveType -> if (longMatch == null) longMatch = candidate
+            }
+        }
+        val resolved = when {
+            intMatch != null -> CachedIndexedMethod(
+                method = intMatch.apply { isAccessible = true },
+                takesLong = false,
+            )
+            longMatch != null -> CachedIndexedMethod(
+                method = longMatch.apply { isAccessible = true },
+                takesLong = true,
+            )
+            else -> null
+        }
+        if (resolved != null) {
+            indexedMethodsByClass.computeIfAbsent(clazz) { ConcurrentHashMap() }[name] = resolved
+            return resolved
+        }
+        missingIndexedMethodsByClass
+            .computeIfAbsent(clazz) { Collections.newSetFromMap(ConcurrentHashMap()) }
+            .add(name)
+        return null
     }
 
     fun callStatic(clazz: Class<*>, name: String, vararg args: Any?): Any? {

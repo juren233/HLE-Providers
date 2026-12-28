@@ -117,6 +117,7 @@ class AppleMusicProviderHookOrderTest {
             "hookAppleNativeLyricsPresentation",
             "hookAppleSystemFontWeight",
             "hookAppleLyricsBlurEffect",
+            "hookAppleLyricsHighlight",
             "hookAppleLyricsUiDiagnostics",
             "hookAppleLyricsBindingDiagnostics",
             "hookAppleLyricsSourceMenu",
