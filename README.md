@@ -1,6 +1,6 @@
 # HLE Providers
 
-HyperLyrics Enhanced 的官方 Lyricon Provider Pack 仓库。
+[HyperLyrics Enhanced](https://github.com/juren233/HyperLyrics-Enhanced) 的官方 Lyricon Provider Pack 仓库。
 
 本仓库保存 Provider 源码、目录、Pack 构建工具与发布工作流。Provider Pack 不需要作为独立 APK 安装；HyperLyrics Enhanced 下载并验签后，通过 libxposed Remote Files交给目标音乐软件进程加载。
 
@@ -26,10 +26,16 @@ python3 scripts/build_provider_pack.py \
 
 Pack ZIP 条目使用固定时间戳，重复构建会得到相同摘要；目录中的 `sha256` 必须与 Pack 文件一致。
 
-## 来源
+## 来源与第三方依赖
 
-首批 Provider 逻辑移植自 Apache-2.0 许可的
-`tomakino/LyricProvider`，修改后的文件保留原作者署名并追加 `juren233`，新文件将只署名为 `juren233`。
+- 首批 Provider 及 Apple Music / QQ 音乐 / 酷我音乐等部分基础逻辑移植自 Apache-2.0 许可的 [tomakino/LyricProvider](https://github.com/tomakino/LyricProvider)：未改动正文的文件保留原作者署名 `Proify, Tomakino`，修改后的文件保留原作者署名并追加 `juren233`，新文件只署名为 `juren233`。
+- 随 Provider Pack 打包分发的第三方开源库（详见 [NOTICE](NOTICE)）：
+  - [ZXing](https://github.com/zxing/zxing) (`com.google.zxing:core`, Apache-2.0) — Apple Music 歌词分享海报二维码生成（打包于 `applemusic.hlp`）。
+  - [AndroidX Core](https://github.com/androidx/androidx) (`androidx.core:core`, Apache-2.0) — Apple Music 插件封面取色颜色工具支持（打包于 `applemusic.hlp`）。
+- 编译期与运行期宿主接口依赖：
+  - [Lyricon](https://github.com/tomakino/lyricon) (`io.github.proify.lyricon:provider`, Apache-2.0) — Lyricon Provider SDK。
+  - [DexKit](https://github.com/LuckyPray/DexKit) (`org.luckypray:dexkit`, LGPL-3.0 / Apache-2.0) — 跨版本 DEX 方法查询与解析（运行时由宿主提供）。
+  - [HyperLyrics Enhanced](https://github.com/juren233/HyperLyrics-Enhanced) (GPL-3.0) — 核心宿主与共享接口契约原件来源。
 
 ### Provider diagnostic logging
 

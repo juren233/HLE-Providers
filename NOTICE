@@ -1,8 +1,18 @@
 HLE Providers
 Copyright 2026 juren233
 
-Portions of provider implementations are derived from tomakino/LyricProvider:
+Portions of provider implementations are derived from tomakino/LyricProvider
+(https://github.com/tomakino/LyricProvider):
 Copyright 2026 Proify, Tomakino
-
 Licensed under the Apache License, Version 2.0.
 
+The Apple Music Provider Pack bundles the following third-party libraries:
+- ZXing (com.google.zxing:core, https://github.com/zxing/zxing)
+  Copyright ZXing authors
+  Licensed under the Apache License, Version 2.0.
+- AndroidX Core (androidx.core:core, https://github.com/androidx/androidx)
+  Copyright The Android Open Source Project
+  Licensed under the Apache License, Version 2.0.
+
+Shared contract and model sources synced under com.juren233.hyperlyricsenhanced
+originate from HyperLyrics Enhanced (https://github.com/juren233/HyperLyrics-Enhanced).
